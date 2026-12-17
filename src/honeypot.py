@@ -1,14 +1,18 @@
+import json
+import logging
+import os
 import socket
 import threading
-import json
 from datetime import datetime, timezone
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from urllib.parse import unquote_plus
+from urllib.parse import parse_qsl, unquote_plus, urlencode
 
-HOST = "0.0.0.0"
+HOST = "127.0.0.1"
 SSH_PORT = 2222
 HTTP_PORT = 8080
 TELNET_PORT = 2323
+LOG_RAW_CREDS = False
 
 SSH_BANNER = b"SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.6\r\n"
 HTTP_LOGIN_PAGE = (
@@ -37,10 +41,47 @@ LOG_FILE = Path("logs/alerts.jsonl")
 MAX_LOG_BYTES = 5 * 1024 * 1024
 CONN_SEMAPHORE = threading.Semaphore(25)
 
-def log_alert(service: str, client_ip: str, client_port: int, payload: str) -> None:
+
+def _get_alert_logger() -> logging.Logger:
     LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
-    if LOG_FILE.exists() and LOG_FILE.stat().st_size > MAX_LOG_BYTES:
-        LOG_FILE.replace(LOG_FILE.with_suffix(".jsonl.1"))
+    logger = logging.getLogger("sentinelnet.alerts")
+    if logger.handlers and getattr(logger.handlers[0], "baseFilename", "") != str(LOG_FILE.resolve()):
+        for h in list(logger.handlers):
+            logger.removeHandler(h)
+            h.close()
+    if not logger.handlers:
+        logger.setLevel(logging.INFO)
+        logger.propagate = False
+        handler = RotatingFileHandler(
+            LOG_FILE, maxBytes=MAX_LOG_BYTES, backupCount=3, encoding="utf-8"
+        )
+        handler.setFormatter(logging.Formatter("%(message)s"))
+        logger.addHandler(handler)
+    if LOG_FILE.exists():
+        try:
+            os.chmod(LOG_FILE, 0o600)
+        except OSError:
+            pass
+    return logger
+
+
+def sanitize_http_body(body: str, log_raw: bool = LOG_RAW_CREDS) -> str:
+    """Redacts sensitive form fields (passwords, tokens, secrets) unless raw logging is enabled."""
+    if log_raw:
+        return unquote_plus(body.strip())
+    pairs = parse_qsl(body.strip(), keep_blank_values=True)
+    if not pairs:
+        return "[REDACTED_BODY]" if body.strip() else ""
+    redacted = []
+    for k, v in pairs:
+        if any(tok in k.lower() for tok in ("pass", "pwd", "secret", "token", "key")):
+            redacted.append((k, "[REDACTED]"))
+        else:
+            redacted.append((k, v))
+    return unquote_plus(urlencode(redacted))
+
+
+def log_alert(service: str, client_ip: str, client_port: int, payload: str) -> None:
     alert = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "type": "HONEYPOT_HIT",
@@ -51,8 +92,8 @@ def log_alert(service: str, client_ip: str, client_port: int, payload: str) -> N
         "payload": payload,
     }
     print(f"\033[91m[ALERT][{service}]\033[0m Hit from {client_ip}:{client_port} | Data: {payload!r}")
-    with LOG_FILE.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(alert) + "\n")
+    _get_alert_logger().info(json.dumps(alert))
+
 
 def handle_ssh_client(conn: socket.socket, addr: tuple[str, int]) -> None:
     client_ip, client_port = addr
@@ -67,7 +108,8 @@ def handle_ssh_client(conn: socket.socket, addr: tuple[str, int]) -> None:
         conn.close()
     log_alert("fake-ssh", client_ip, client_port, payload)
 
-def handle_telnet_client(conn: socket.socket, addr: tuple[str, int]) -> None:
+
+def handle_telnet_client(conn: socket.socket, addr: tuple[str, int], log_raw: bool = LOG_RAW_CREDS) -> None:
     client_ip, client_port = addr
     conn.settimeout(5.0)
     try:
@@ -75,14 +117,16 @@ def handle_telnet_client(conn: socket.socket, addr: tuple[str, int]) -> None:
         user = conn.recv(256).decode("utf-8", errors="replace").strip()
         conn.sendall(b"Password: ")
         pw = conn.recv(256).decode("utf-8", errors="replace").strip()
-        payload = f"user={user!r}, pass={pw!r}"
+        logged_pw = pw if log_raw else "[REDACTED]"
+        payload = f"user={user!r}, pass={logged_pw!r}"
     except (socket.timeout, ConnectionResetError, BrokenPipeError):
         payload = "<telnet probe / timeout>"
     finally:
         conn.close()
     log_alert("fake-telnet", client_ip, client_port, payload)
 
-def handle_http_client(conn: socket.socket, addr: tuple[str, int]) -> None:
+
+def handle_http_client(conn: socket.socket, addr: tuple[str, int], log_raw: bool = LOG_RAW_CREDS) -> None:
     client_ip, client_port = addr
     conn.settimeout(5.0)
     try:
@@ -91,7 +135,8 @@ def handle_http_client(conn: socket.socket, addr: tuple[str, int]) -> None:
         request_line = lines[0] if lines else "<empty request>"
         if request_line.startswith("POST "):
             body = raw_req.split("\r\n\r\n", 1)[1] if "\r\n\r\n" in raw_req else ""
-            payload = f"{request_line} | creds={unquote_plus(body.strip())}"
+            safe_body = sanitize_http_body(body, log_raw=log_raw)
+            payload = f"{request_line} | creds={safe_body}"
             conn.sendall(HTTP_DENIED_PAGE)
         else:
             payload = request_line
@@ -102,17 +147,20 @@ def handle_http_client(conn: socket.socket, addr: tuple[str, int]) -> None:
         conn.close()
     log_alert("fake-http-admin", client_ip, client_port, payload)
 
+
 def _serve_tcp(host: str, port: int, handler, label: str) -> None:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
         server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         server.bind((host, port))
         server.listen(15)
         print(f"[*] SentinelNet {label} listening on {host}:{port}...")
+
         def _guarded(c, a):
             try:
                 handler(c, a)
             finally:
                 CONN_SEMAPHORE.release()
+
         while True:
             conn, addr = server.accept()
             if not CONN_SEMAPHORE.acquire(blocking=False):
@@ -120,8 +168,10 @@ def _serve_tcp(host: str, port: int, handler, label: str) -> None:
                 continue
             threading.Thread(target=_guarded, args=(conn, addr), daemon=True).start()
 
+
 def start_honeypot(host: str = HOST, port: int = SSH_PORT) -> None:
-    _serve_tcp(host, port, handle_ssh_client, "SSH Honeypot")
+    _serve_tcp(host, port, handle_ssh_client, "SSH-Banner Emulator")
+
 
 def start_all_honeypots(
     host: str = HOST,
@@ -129,9 +179,10 @@ def start_all_honeypots(
     http_port: int = HTTP_PORT,
     telnet_port: int = TELNET_PORT,
 ) -> None:
-    threading.Thread(target=_serve_tcp, args=(host, ssh_port, handle_ssh_client, "SSH Honeypot"), daemon=True).start()
-    threading.Thread(target=_serve_tcp, args=(host, http_port, handle_http_client, "HTTP Admin Honeypot"), daemon=True).start()
-    threading.Thread(target=_serve_tcp, args=(host, telnet_port, handle_telnet_client, "Telnet Honeypot"), daemon=True).start()
+    threading.Thread(target=_serve_tcp, args=(host, ssh_port, handle_ssh_client, "SSH-Banner Emulator"), daemon=True).start()
+    threading.Thread(target=_serve_tcp, args=(host, http_port, handle_http_client, "HTTP-Login Emulator"), daemon=True).start()
+    threading.Thread(target=_serve_tcp, args=(host, telnet_port, handle_telnet_client, "Telnet-Prompt Emulator"), daemon=True).start()
+
 
 if __name__ == "__main__":
     try:

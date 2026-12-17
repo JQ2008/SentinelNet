@@ -2,18 +2,18 @@
 
 [![SentinelNet CI](https://github.com)](https://github.com)
 
-A lightweight, cross-platform **Intrusion Detection System (IDS), Multi-Service Honeypot, Forensic Packet Recorder & Interactive Web SOC** built in Python for **Linux and Windows**.
+A lightweight, cross-platform **Intrusion Detection System (IDS), Low-Interaction Protocol Emulator Suite, Forensic Packet Recorder & Interactive Web SOC** built in Python for **Linux and Windows**.
 
-SentinelNet combines real-time packet dissection (`scapy`), multi-protocol deception engineering (SSH, HTTP Admin Portal, and Telnet decoys), automated Wireshark `.pcap` evidence capture, guarded OS firewall enforcement (`ufw` on Linux / `netsh` on Windows), and dual live dashboards (a `rich` terminal UI and a token-hardened FastAPI Web SOC).
+SentinelNet combines real-time packet dissection (`scapy`), low-interaction deception listeners (SSH-banner, HTTP-login, and Telnet-prompt emulators), source-filtered Wireshark `.pcap` evidence capture, event-driven OS firewall enforcement (`ufw` on Linux / `netsh` on Windows), and dual live dashboards (a `rich` terminal UI and a token-hardened FastAPI Web SOC).
 
 ## Core Capabilities
 - **TCP SYN Port-Scan Detection (`src/detector.py`):** Tracks unique destination ports probed per source IP over a sliding 5-second window to detect stealth and connect scans.
-- **ARP Spoofing / MITM Detection (`src/detector.py`):** Maintains a dynamic IP-to-MAC binding table and fires high-severity alerts when an IP address abruptly changes its hardware MAC address.
-- **Shannon Entropy DNS Tunneling Detector (`src/detector.py`):** Evaluates UDP port `53` queries for high-entropy, long subdomains (H ≥ 3.7 bits) indicative of covert data exfiltration or C2 beaconing.
-- **Forensic PCAP Flight Recorder (`src/detector.py`):** Maintains a bounded 200-packet ring buffer in memory and dumps rotating `.pcap` files (`logs/evidence/*.pcap`) whenever an intrusion alert triggers for immediate inspection in Wireshark.
-- **Multi-Service Honeypot (`src/honeypot.py`):** Emulates an OpenSSH server (`2222`), an HTTP Router/Gateway Admin Login Portal (`8080`), and a Telnet prompt (`2323`), protected by connection semaphores and log rotation.
-- **Guarded Cross-Platform Firewall Response (`src/responder.py`):** Validates attacker IPs against a strict allowlist before issuing `ufw` (Linux) or `netsh advfirewall` (Windows) block rules, defaulting to safe `--dry-run` mode.
-- **Dual Live Dashboards (`src/cli.py` & `src/web.py`):** Provides both a real-time `rich` CLI dashboard and an optional `--web` FastAPI Security Operations Center (`http://127.0.0.1:8000`) with startup session-token authentication (`X-Sentinel-Token`), XSS escaping, ARP/PCAP inspection tabs, and one-click JSON incident report export.
+- **ARP Spoofing / Baseline Tracking (`src/detector.py`):** Maintains a dynamic IP-to-MAC baseline table, alerts on abrupt MAC transitions, and updates the learned baseline to prevent alert loops after legitimate DHCP changes.
+- **Per-Label Shannon Entropy DNS Tunneling Detector (`src/detector.py`):** Evaluates individual subdomain labels on UDP port `53` for high entropy (H >= 3.7 bits) indicative of covert data exfiltration or C2 beaconing.
+- **Source-Filtered PCAP Flight Recorder (`src/detector.py`):** Maintains a bounded 500-packet ring buffer in memory and dumps collision-free, microsecond-stamped `.pcap` files (`logs/evidence/*.pcap`) filtered strictly to packets matching the triggering IP.
+- **Low-Interaction Protocol Emulators (`src/honeypot.py`):** Emulates an SSH banner (`2222`), an HTTP Gateway Login page (`8080`), and a Telnet login prompt (`2323`)—not full OS daemons—bound to `127.0.0.1` by default, with automatic password redaction (`[REDACTED]`), `5.0s` socket timeouts, connection semaphores, and rotating `0o600` logs.
+- **Event-Driven Cross-Platform Firewall Response (`src/responder.py` & `src/cli.py`):** Validates attacker IPs against local interface addresses and a shared CLI/Web allowlist (`logs/allowlist.json`), deduplicating active rules so each IP is blocked at most once per session (`--dry-run` by default).
+- **Dual Live Dashboards (`src/cli.py` & `src/web.py`):** Provides both a real-time `rich` CLI dashboard and an optional `--web` FastAPI Security Operations Center (`http://127.0.0.1:8000`) with per-session `X-Sentinel-Token` authentication across all read and write routes, strict DOM `textContent` rendering (zero `innerHTML`), ARP/PCAP inspection tabs, and one-click JSON incident report export.
 
 ## Quick Start
 
@@ -25,7 +25,7 @@ python3 -m venv venv
 source venv/bin/activate
 pip install -r requirements.txt
 
-# Run the automated security test suite (no root required)
+# Run the automated security test suite (16 tests, no root required)
 pytest -v
 
 # Start the unified CLI dashboard + Web SOC on loopback (safe dry-run mode)
@@ -51,7 +51,9 @@ python -m src.cli --web
 
 ## CLI Options
 - `--iface <name>`: Network interface to monitor (default: `lo` on Linux, auto-detected on Windows; e.g., `wlan0` or `"Wi-Fi"`).
-- `--honeypot-port <port>`: Port for the decoy SSH service (default: `2222`; HTTP runs on `8080`, Telnet on `2323`).
+- `--honeypot-host <ip>`: Bind address for decoy listeners (default: `127.0.0.1`).
+- `--expose-lan`: Bind decoy listeners to `0.0.0.0` across all interfaces (use only on isolated lab networks you control).
+- `--honeypot-port <port>`: Port for the SSH-banner emulator (default: `2222`; HTTP runs on `8080`, Telnet on `2323`).
 - `--web`: Launch the FastAPI Web SOC UI at `http://127.0.0.1:8000`.
 - `--active-block`: Enable live OS firewall blocking (`ufw` / `netsh`, disabled by default).
 
@@ -59,12 +61,12 @@ python -m src.cli --web
 ```text
 sentinelnet/
 ├── src/
-│   ├── cli.py          # Unified Rich terminal dashboard & thread orchestrator
-│   ├── dashboard.html  # XSS-escaped multi-tab Web SOC front-end
-│   ├── detector.py     # Scapy TCP SYN, ARP spoof, DNS entropy & PCAP recorder
-│   ├── honeypot.py     # Multi-threaded SSH, HTTP Admin & Telnet decoy listeners
-│   ├── responder.py    # Cross-platform allowlist-guarded UFW/Netsh responder
-│   └── web.py          # Token-hardened FastAPI Web SOC & PCAP download API
+│   ├── cli.py          # Unified Rich terminal dashboard & event-driven responder loop
+│   ├── dashboard.html  # DOM-safe (textContent) multi-tab Web SOC front-end
+│   ├── detector.py     # Scapy TCP SYN, ARP baseline, per-label DNS entropy & PCAP recorder
+│   ├── honeypot.py     # Low-interaction SSH, HTTP & Telnet protocol emulators with redaction
+│   ├── responder.py    # Shared-allowlist, idempotent UFW/Netsh firewall responder
+│   └── web.py          # Token-authenticated FastAPI Web SOC & path-validated PCAP API
 ├── tests/
 │   └── test_security.py
 ├── SECURITY.md

@@ -4,24 +4,27 @@ import secrets
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel
 from scapy.all import IP, TCP, UDP, DNS, DNSQR
-from src import detector, honeypot
+from src import detector, honeypot, responder
 
 LOG_FILE = Path("logs/alerts.jsonl")
 TEMPLATE_FILE = Path(__file__).parent / "dashboard.html"
 SESSION_TOKEN = secrets.token_urlsafe(16)
 app = FastAPI(title="SentinelNet Interactive Web SOC")
-custom_allowlist: set[str] = set()
+
 
 class IpAction(BaseModel):
     ip: str
 
-def verify_token(x_sentinel_token: str | None) -> None:
-    if x_sentinel_token != SESSION_TOKEN:
-        raise HTTPException(status_code=403, detail="Invalid or missing X-Sentinel-Token")
+
+def verify_token(x_sentinel_token: str | None = None, query_token: str | None = None) -> None:
+    provided = x_sentinel_token or query_token or ""
+    if not provided or not secrets.compare_digest(provided, SESSION_TOKEN):
+        raise HTTPException(status_code=403, detail="Invalid or missing session token")
+
 
 def read_alerts(limit: int = 200) -> list[dict]:
     if not LOG_FILE.exists():
@@ -33,6 +36,7 @@ def read_alerts(limit: int = 200) -> list[dict]:
         except json.JSONDecodeError:
             continue
     return list(reversed(alerts[-limit:]))
+
 
 def list_pcaps() -> list[dict]:
     if not detector.EVIDENCE_DIR.exists():
@@ -47,8 +51,15 @@ def list_pcaps() -> list[dict]:
         for p in files[:50]
     ]
 
+
 @app.get("/api/alerts")
-def get_alerts(threat_type: str = "ALL", q: str = ""):
+def get_alerts(
+    threat_type: str = "ALL",
+    q: str = "",
+    x_sentinel_token: str | None = Header(default=None),
+    token: str | None = Query(default=None),
+):
+    verify_token(x_sentinel_token, token)
     alerts = read_alerts(limit=200)
     by_type = Counter(a.get("type", "UNKNOWN") for a in alerts)
     by_ip = Counter(a.get("source_ip", "unknown") for a in alerts)
@@ -60,15 +71,17 @@ def get_alerts(threat_type: str = "ALL", q: str = ""):
         needle = q.strip().lower()
         filtered = [a for a in filtered if needle in json.dumps(a).lower()]
 
+    shared_allowlist = sorted(responder.load_allowlist())
     return {
         "total": len(alerts),
         "by_type": dict(by_type),
         "top_attackers": by_ip.most_common(5),
-        "allowlist": sorted(custom_allowlist),
+        "allowlist": shared_allowlist,
         "arp_table": [{"ip": ip, "mac": mac} for ip, mac in sorted(detector.arp_table.items())],
         "pcaps": list_pcaps(),
         "alerts": filtered[:40],
     }
+
 
 @app.post("/api/simulate/{scenario}")
 def simulate_attack(scenario: str, x_sentinel_token: str | None = Header(default=None)):
@@ -87,10 +100,11 @@ def simulate_attack(scenario: str, x_sentinel_token: str | None = Header(default
         return {"status": "ok", "simulated": "DNS_TUNNEL"}
 
     if scenario == "honeypot":
-        honeypot.log_alert("fake-ssh", "198.51.100.99", 51422, "root:admin1234")
+        honeypot.log_alert("fake-ssh", "198.51.100.99", 51422, "SSH-2.0-OpenSSH_Probe")
         return {"status": "ok", "simulated": "HONEYPOT_HIT"}
 
     raise HTTPException(status_code=400, detail="Unknown simulation scenario")
+
 
 @app.post("/api/allowlist")
 def add_allowlist(item: IpAction, x_sentinel_token: str | None = Header(default=None)):
@@ -99,8 +113,11 @@ def add_allowlist(item: IpAction, x_sentinel_token: str | None = Header(default=
         normalized = str(ipaddress.ip_address(item.ip.strip()))
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid IPv4 or IPv6 address")
-    custom_allowlist.add(normalized)
-    return {"status": "ok", "allowlist": sorted(custom_allowlist)}
+    current = responder.load_allowlist()
+    current.add(normalized)
+    responder.save_allowlist(current)
+    return {"status": "ok", "allowlist": sorted(current)}
+
 
 @app.post("/api/alerts/clear")
 def clear_alerts(x_sentinel_token: str | None = Header(default=None)):
@@ -109,21 +126,35 @@ def clear_alerts(x_sentinel_token: str | None = Header(default=None)):
         LOG_FILE.write_text("", encoding="utf-8")
     return {"status": "cleared"}
 
+
 @app.get("/api/pcap/{filename}")
-def download_pcap(filename: str):
-    safe_name = Path(filename).name
-    target = detector.EVIDENCE_DIR / safe_name
-    if not target.exists():
+def download_pcap(
+    filename: str,
+    x_sentinel_token: str | None = Header(default=None),
+    token: str | None = Query(default=None),
+):
+    verify_token(x_sentinel_token, token)
+    evidence_root = detector.EVIDENCE_DIR.resolve()
+    candidate = (evidence_root / filename).resolve()
+    if candidate.parent != evidence_root or candidate.suffix.lower() != ".pcap":
+        raise HTTPException(status_code=400, detail="Invalid PCAP filename")
+    if not candidate.exists():
         raise HTTPException(status_code=404, detail="PCAP file not found")
-    return FileResponse(path=target, filename=safe_name, media_type="application/vnd.tcpdump.pcap")
+    return FileResponse(path=candidate, filename=candidate.name, media_type="application/vnd.tcpdump.pcap")
+
 
 @app.get("/api/report")
-def export_report():
+def export_report(
+    x_sentinel_token: str | None = Header(default=None),
+    token: str | None = Query(default=None),
+):
+    verify_token(x_sentinel_token, token)
     alerts = read_alerts(limit=500)
     return JSONResponse(
         content={"project": "SentinelNet v2.0", "alert_count": len(alerts), "incidents": alerts},
         headers={"Content-Disposition": "attachment; filename=sentinelnet_incident_report.json"},
     )
+
 
 @app.get("/", response_class=HTMLResponse)
 def index():

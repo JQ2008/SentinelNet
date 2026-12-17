@@ -101,7 +101,7 @@ def test_http_admin_honeypot_captures_post_credentials(tmp_path, monkeypatch):
     alerts = [json.loads(line) for line in log_file.read_text().splitlines()]
     assert len(alerts) == 1
     assert alerts[0]["service"] == "fake-http-admin"
-    assert "SuperSecret99" in alerts[0]["payload"]
+    assert "SuperSecret99" not in alerts[0]["payload"] and "[REDACTED]" in alerts[0]["payload"]
 
 def test_interactive_web_soc_simulation_and_filtering(tmp_path, monkeypatch):
     log_file = tmp_path / "alerts.jsonl"
@@ -114,7 +114,7 @@ def test_interactive_web_soc_simulation_and_filtering(tmp_path, monkeypatch):
     resp = client.post("/api/simulate/dns_tunnel", headers={"X-Sentinel-Token": web.SESSION_TOKEN})
     assert resp.status_code == 200
 
-    filtered = client.get("/api/alerts?threat_type=DNS_TUNNEL").json()
+    filtered = client.get("/api/alerts?threat_type=DNS_TUNNEL", headers={"X-Sentinel-Token": web.SESSION_TOKEN}).json()
     assert filtered["total"] == 1
     assert filtered["alerts"][0]["type"] == "DNS_TUNNEL"
 
@@ -128,9 +128,8 @@ def test_pcap_rotation_caps_disk_usage(tmp_path, monkeypatch):
     monkeypatch.setattr(detector, "EVIDENCE_DIR", evidence_dir)
     monkeypatch.setattr(detector, "MAX_PCAP_FILES", 3)
     detector.packet_ring_buffer.clear()
-    detector.packet_ring_buffer.append(IP(src="1.1.1.1", dst="2.2.2.2") / TCP(dport=80, flags="S"))
-
     for i in range(5):
+        detector.packet_ring_buffer.append(IP(src=f"198.51.100.{i}", dst="2.2.2.2") / TCP(dport=80, flags="S"))
         detector.save_pcap_evidence("PORT_SCAN", f"198.51.100.{i}")
         time.sleep(0.01)
 
@@ -155,3 +154,35 @@ def test_cross_platform_firewall_command_generation():
     win_cmd = responder.build_firewall_command("203.0.113.5", "Windows")
     assert win_cmd[0] == "netsh"
     assert "remoteip=203.0.113.5" in win_cmd
+
+
+def test_web_soc_enforces_token_across_read_routes():
+    client = TestClient(web.app)
+    assert client.get("/api/alerts").status_code == 403
+    assert client.get("/api/report").status_code == 403
+    assert client.get("/api/pcap/sample.pcap").status_code == 403
+
+def test_web_soc_blocks_pcap_path_traversal(tmp_path, monkeypatch):
+    evidence_dir = tmp_path / "evidence"
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(detector, "EVIDENCE_DIR", evidence_dir)
+    client = TestClient(web.app)
+    resp = client.get("/api/pcap/..%2F..%2Fetc%2Fpasswd", headers={"X-Sentinel-Token": web.SESSION_TOKEN})
+    assert resp.status_code in (400, 404)
+    assert client.get("/api/pcap/alerts.jsonl", headers={"X-Sentinel-Token": web.SESSION_TOKEN}).status_code == 400
+
+def test_responder_deduplicates_firewall_blocks(tmp_path, monkeypatch):
+    monkeypatch.setattr(responder, "ALLOWLIST_FILE", tmp_path / "allowlist.json")
+    responder.reset_blocked_cache()
+    calls = []
+    monkeypatch.setattr(responder.subprocess, "run", lambda cmd, **kw: calls.append(cmd))
+    assert responder.block_ip("203.0.113.42", dry_run=False).action == "BLOCKED"
+    assert responder.block_ip("203.0.113.42", dry_run=False).action == "ALREADY_BLOCKED"
+    assert len(calls) == 1
+
+def test_alert_state_tracking_is_bounded(monkeypatch):
+    monkeypatch.setattr(detector, "MAX_TRACKED_IPS", 5)
+    detector.last_alerted.clear()
+    for i in range(10):
+        assert detector.should_alert("PORT_SCAN", f"198.51.100.{i}", now=float(i + 1)) is True
+    assert len(detector.last_alerted) == 5
