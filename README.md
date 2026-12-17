@@ -16,7 +16,7 @@ SentinelNet combines real-time packet dissection (`scapy`), multi-protocol decep
 ## Quick Start
 
 ```bash
-git clone https://github.comJQ2008/SentinelNet.gitJQ2008/SentinelNet.git
+git clone https://https://github.com/SentinelNet.gitJQ2008/SentinelNet.git
 cd SentinelNet
 python3 -m venv venv
 source venv/bin/activate
