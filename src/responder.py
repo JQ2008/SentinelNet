@@ -1,4 +1,5 @@
 import ipaddress
+import platform
 import subprocess
 from dataclasses import dataclass
 
@@ -24,16 +25,27 @@ def is_safe_to_block(ip_str: str, allowlist: set[str] | None = None) -> tuple[bo
 
     return True, "Eligible for firewall rule"
 
+def build_firewall_command(ip_str: str, system_name: str | None = None) -> list[str]:
+    os_name = (system_name or platform.system()).lower()
+    if os_name == "windows":
+        return [
+            "netsh", "advfirewall", "firewall", "add", "rule",
+            f"name=SentinelNet_Block_{ip_str}",
+            "dir=in", "action=block", f"remoteip={ip_str}",
+        ]
+    return ["ufw", "deny", "from", ip_str]
+
 def block_ip(ip_str: str, dry_run: bool = True, allowlist: set[str] | None = None) -> BlockResult:
     safe, reason = is_safe_to_block(ip_str, allowlist)
     if not safe:
         return BlockResult(ip=ip_str, action="SKIPPED", reason=reason)
 
+    cmd = build_firewall_command(ip_str)
     if dry_run:
-        return BlockResult(ip=ip_str, action="DRY_RUN_BLOCK", reason=f"Would execute: ufw deny from {ip_str}")
+        return BlockResult(ip=ip_str, action="DRY_RUN_BLOCK", reason=f"Would execute: {' '.join(cmd)}")
 
     try:
-        subprocess.run(["ufw", "deny", "from", ip_str], check=True, capture_output=True, text=True)
-        return BlockResult(ip=ip_str, action="BLOCKED", reason="Added UFW deny rule")
+        subprocess.run(cmd, check=True, capture_output=True, text=True)
+        return BlockResult(ip=ip_str, action="BLOCKED", reason=f"Applied firewall rule via {cmd[0]}")
     except (FileNotFoundError, subprocess.CalledProcessError) as exc:
         return BlockResult(ip=ip_str, action="ERROR", reason=str(exc))

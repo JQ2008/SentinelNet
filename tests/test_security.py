@@ -149,3 +149,9 @@ def test_dashboard_html_escapes_untrusted_payloads():
     html = Path("src/dashboard.html").read_text(encoding="utf-8")
     assert "function esc(s)" in html
     assert "esc(detail)" in html
+
+def test_cross_platform_firewall_command_generation():
+    assert responder.build_firewall_command("203.0.113.5", "Linux") == ["ufw", "deny", "from", "203.0.113.5"]
+    win_cmd = responder.build_firewall_command("203.0.113.5", "Windows")
+    assert win_cmd[0] == "netsh"
+    assert "remoteip=203.0.113.5" in win_cmd

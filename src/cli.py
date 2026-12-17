@@ -1,5 +1,6 @@
 import argparse
 import json
+import platform
 import threading
 import time
 from pathlib import Path
@@ -55,12 +56,13 @@ def build_dashboard(iface: str, port: int, dry_run: bool) -> Panel:
         res = responder.block_ip(src_ip, dry_run=dry_run)
         table.add_row(ts, atype, src_ip, details, res.action)
 
-    header = f"Interface: [bold cyan]{iface}[/bold cyan] | Decoys: [bold cyan]SSH:{port} HTTP:8080 Telnet:2323[/bold cyan] | Defense: {mode_label}"
+    header = f"Interface: [bold cyan]{iface or "auto"}[/bold cyan] | Decoys: [bold cyan]SSH:{port} HTTP:8080 Telnet:2323[/bold cyan] | Defense: {mode_label}"
     return Panel(table, title="[bold green]SentinelNet v2.0 — IDS, Deception & Forensics[/bold green]", subtitle=header)
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="SentinelNet Local IDS & Honeypot Daemon")
-    parser.add_argument("--iface", default="lo", help="Network interface to sniff (default: lo)")
+    default_iface = None if platform.system() == "Windows" else "lo"
+    parser.add_argument("--iface", default=default_iface, help="Network interface to sniff (default: lo on Linux, auto on Windows)")
     parser.add_argument("--honeypot-port", type=int, default=2222, help="Decoy SSH port (default: 2222)")
     parser.add_argument("--active-block", action="store_true", help="Enable live UFW firewall blocking (off by default)")
     parser.add_argument("--web", action="store_true", help="Start local FastAPI Web SOC UI on port 8000")
