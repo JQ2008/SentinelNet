@@ -122,3 +122,30 @@ def test_web_soc_rejects_unauthorized_simulation_without_token():
     client = TestClient(web.app)
     resp = client.post("/api/simulate/port_scan")
     assert resp.status_code == 403
+
+def test_pcap_rotation_caps_disk_usage(tmp_path, monkeypatch):
+    evidence_dir = tmp_path / "evidence"
+    monkeypatch.setattr(detector, "EVIDENCE_DIR", evidence_dir)
+    monkeypatch.setattr(detector, "MAX_PCAP_FILES", 3)
+    detector.packet_ring_buffer.clear()
+    detector.packet_ring_buffer.append(IP(src="1.1.1.1", dst="2.2.2.2") / TCP(dport=80, flags="S"))
+
+    for i in range(5):
+        detector.save_pcap_evidence("PORT_SCAN", f"198.51.100.{i}")
+        time.sleep(0.01)
+
+    assert len(list(evidence_dir.glob("*.pcap"))) == 3
+
+def test_web_soc_rejects_invalid_allowlist_ip():
+    client = TestClient(web.app)
+    resp = client.post(
+        "/api/allowlist",
+        json={"ip": "not-an-ip; rm -rf /"},
+        headers={"X-Sentinel-Token": web.SESSION_TOKEN},
+    )
+    assert resp.status_code == 400
+
+def test_dashboard_html_escapes_untrusted_payloads():
+    html = Path("src/dashboard.html").read_text(encoding="utf-8")
+    assert "function esc(s)" in html
+    assert "esc(detail)" in html

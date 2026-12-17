@@ -34,9 +34,13 @@ HTTP_DENIED_PAGE = (
 )
 
 LOG_FILE = Path("logs/alerts.jsonl")
+MAX_LOG_BYTES = 5 * 1024 * 1024
+CONN_SEMAPHORE = threading.Semaphore(25)
 
 def log_alert(service: str, client_ip: str, client_port: int, payload: str) -> None:
     LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    if LOG_FILE.exists() and LOG_FILE.stat().st_size > MAX_LOG_BYTES:
+        LOG_FILE.replace(LOG_FILE.with_suffix(".jsonl.1"))
     alert = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "type": "HONEYPOT_HIT",
@@ -104,9 +108,17 @@ def _serve_tcp(host: str, port: int, handler, label: str) -> None:
         server.bind((host, port))
         server.listen(15)
         print(f"[*] SentinelNet {label} listening on {host}:{port}...")
+        def _guarded(c, a):
+            try:
+                handler(c, a)
+            finally:
+                CONN_SEMAPHORE.release()
         while True:
             conn, addr = server.accept()
-            threading.Thread(target=handler, args=(conn, addr), daemon=True).start()
+            if not CONN_SEMAPHORE.acquire(blocking=False):
+                conn.close()
+                continue
+            threading.Thread(target=_guarded, args=(conn, addr), daemon=True).start()
 
 def start_honeypot(host: str = HOST, port: int = SSH_PORT) -> None:
     _serve_tcp(host, port, handle_ssh_client, "SSH Honeypot")

@@ -1,3 +1,4 @@
+import ipaddress
 import json
 import secrets
 from collections import Counter
@@ -94,7 +95,11 @@ def simulate_attack(scenario: str, x_sentinel_token: str | None = Header(default
 @app.post("/api/allowlist")
 def add_allowlist(item: IpAction, x_sentinel_token: str | None = Header(default=None)):
     verify_token(x_sentinel_token)
-    custom_allowlist.add(item.ip.strip())
+    try:
+        normalized = str(ipaddress.ip_address(item.ip.strip()))
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid IPv4 or IPv6 address")
+    custom_allowlist.add(normalized)
     return {"status": "ok", "allowlist": sorted(custom_allowlist)}
 
 @app.post("/api/alerts/clear")

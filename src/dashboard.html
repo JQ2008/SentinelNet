@@ -91,6 +91,9 @@
   </div>
   <script>
     const TOKEN = "__SESSION_TOKEN__";
+    function esc(s) {
+      return String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c]));
+    }
     function switchTab(name) {
       ['alerts', 'arp', 'pcaps', 'defense'].forEach(t => {
         document.getElementById('view-' + t).classList.toggle('hidden', t !== name);
@@ -129,7 +132,7 @@
           const fname = a.pcap_evidence.split('/').pop();
           pcapLink = ' <a class="btn" style="padding:2px 7px;font-size:0.75rem;" href="/api/pcap/' + fname + '">Download PCAP</a>';
         }
-        return '<tr><td>' + (a.timestamp || '').slice(0,19).replace('T',' ') + '</td><td><span class="badge">' + a.type + '</span></td><td>' + (a.service || '-') + '</td><td><code>' + a.source_ip + '</code></td><td>' + detail + pcapLink + '</td></tr>';
+        return '<tr><td>' + esc((a.timestamp || '').slice(0,19).replace('T',' ')) + '</td><td><span class="badge">' + esc(a.type) + '</span></td><td>' + esc(a.service || '-') + '</td><td><code>' + esc(a.source_ip) + '</code></td><td>' + esc(detail) + pcapLink + '</td></tr>';
       }).join('');
 
       document.getElementById('arp-rows').innerHTML = data.arp_table.length
