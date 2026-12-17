@@ -1,7 +1,0 @@
-{"timestamp": "2026-12-17T09:12:23.560119+00:00", "type": "HONEYPOT_HIT", "service": "fake-ssh", "source_ip": "127.0.0.1", "source_port": 36440, "payload": "<no payload / timeout>"}
-{"timestamp": "2026-12-17T09:16:18.195132+00:00", "type": "HONEYPOT_HIT", "service": "fake-ssh", "source_ip": "127.0.0.1", "source_port": 55960, "payload": "<no payload / timeout>"}
-{"timestamp": "2026-12-17T09:21:22.393617+00:00", "type": "PORT_SCAN", "service": "network-ids", "source_ip": "127.0.0.1", "unique_ports_count": 10, "sample_ports": [8000, 8001, 8002, 8003, 8004, 8005, 8006, 8007, 8008, 8009]}
-{"timestamp": "2026-12-17T09:44:29.738780+00:00", "type": "HONEYPOT_HIT", "severity": "MEDIUM", "service": "fake-http-admin", "source_ip": "127.0.0.1", "source_port": 51666, "payload": "GET / HTTP/1.1"}
-{"timestamp": "2026-12-17T09:44:30.196753+00:00", "type": "HONEYPOT_HIT", "severity": "MEDIUM", "service": "fake-http-admin", "source_ip": "127.0.0.1", "source_port": 51682, "payload": "GET /favicon.ico HTTP/1.1"}
-{"timestamp": "2026-12-17T09:44:48.691644+00:00", "type": "HONEYPOT_HIT", "severity": "MEDIUM", "service": "fake-http-admin", "source_ip": "127.0.0.1", "source_port": 39560, "payload": "POST /login HTTP/1.1 | creds=username=breh&password=12"}
-{"timestamp": "2026-12-17T09:57:39.077608+00:00", "type": "HONEYPOT_HIT", "severity": "MEDIUM", "service": "fake-ssh", "source_ip": "198.51.100.99", "source_port": 51422, "payload": "root:admin1234"}
