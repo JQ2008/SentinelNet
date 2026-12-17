@@ -1,5 +1,7 @@
 # SentinelNet v2.0
 
+[![SentinelNet CI](https://github.com/JQ2008/SentinelNet/actions/workflows/ci.yml/badge.svg)](https://github.com/JQ2008/SentinelNet/actions/workflows/ci.yml)
+
 A lightweight, host-based **Intrusion Detection System (IDS), Multi-Service Honeypot, Forensic Packet Recorder & Interactive Web SOC** built in Python for Linux.
 
 SentinelNet combines real-time packet dissection (`scapy`), multi-protocol deception engineering (SSH, HTTP Admin Portal, and Telnet decoys), automated Wireshark `.pcap` evidence capture, guarded firewall enforcement (`ufw`), and dual live dashboards (a `rich` terminal UI and a token-hardened FastAPI Web SOC).
