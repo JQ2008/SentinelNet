@@ -1,0 +1,129 @@
+import socket
+import threading
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import unquote_plus
+
+HOST = "0.0.0.0"
+SSH_PORT = 2222
+HTTP_PORT = 8080
+TELNET_PORT = 2323
+
+SSH_BANNER = b"SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.6\r\n"
+HTTP_LOGIN_PAGE = (
+    b"HTTP/1.1 200 OK\r\n"
+    b"Content-Type: text/html; charset=utf-8\r\n"
+    b"Server: nginx/1.18.0 (Ubuntu)\r\n"
+    b"Connection: close\r\n\r\n"
+    b"<!DOCTYPE html><html><head><title>Gateway Admin Login</title>"
+    b"<style>body{font-family:sans-serif;background:#111;color:#eee;display:flex;justify-content:center;margin-top:80px}"
+    b"form{background:#1e1e1e;padding:24px;border-radius:8px;border:1px solid #333;width:280px}"
+    b"input{width:100%;padding:8px;margin:8px 0;box-sizing:border-box;background:#2a2a2a;border:1px solid #444;color:#fff}"
+    b"button{width:100%;padding:10px;background:#0d6efd;color:#fff;border:none;border-radius:4px;cursor:pointer}</style></head>"
+    b"<body><form method='POST' action='/login'><h3>Admin Gateway</h3>"
+    b"<input name='username' placeholder='Username' required>"
+    b"<input name='password' type='password' placeholder='Password' required>"
+    b"<button type='submit'>Sign In</button></form></body></html>"
+)
+HTTP_DENIED_PAGE = (
+    b"HTTP/1.1 401 Unauthorized\r\n"
+    b"Content-Type: text/plain\r\n"
+    b"Connection: close\r\n\r\n"
+    b"Invalid administrator credentials.\r\n"
+)
+
+LOG_FILE = Path("logs/alerts.jsonl")
+
+def log_alert(service: str, client_ip: str, client_port: int, payload: str) -> None:
+    LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    alert = {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "type": "HONEYPOT_HIT",
+        "severity": "MEDIUM",
+        "service": service,
+        "source_ip": client_ip,
+        "source_port": client_port,
+        "payload": payload,
+    }
+    print(f"\033[91m[ALERT][{service}]\033[0m Hit from {client_ip}:{client_port} | Data: {payload!r}")
+    with LOG_FILE.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(alert) + "\n")
+
+def handle_ssh_client(conn: socket.socket, addr: tuple[str, int]) -> None:
+    client_ip, client_port = addr
+    conn.settimeout(5.0)
+    try:
+        conn.sendall(SSH_BANNER)
+        raw_data = conn.recv(1024)
+        payload = raw_data.decode("utf-8", errors="replace").strip() or "<empty>"
+    except (socket.timeout, ConnectionResetError, BrokenPipeError):
+        payload = "<no payload / timeout>"
+    finally:
+        conn.close()
+    log_alert("fake-ssh", client_ip, client_port, payload)
+
+def handle_telnet_client(conn: socket.socket, addr: tuple[str, int]) -> None:
+    client_ip, client_port = addr
+    conn.settimeout(5.0)
+    try:
+        conn.sendall(b"Ubuntu 22.04.3 LTS\r\nlogin: ")
+        user = conn.recv(256).decode("utf-8", errors="replace").strip()
+        conn.sendall(b"Password: ")
+        pw = conn.recv(256).decode("utf-8", errors="replace").strip()
+        payload = f"user={user!r}, pass={pw!r}"
+    except (socket.timeout, ConnectionResetError, BrokenPipeError):
+        payload = "<telnet probe / timeout>"
+    finally:
+        conn.close()
+    log_alert("fake-telnet", client_ip, client_port, payload)
+
+def handle_http_client(conn: socket.socket, addr: tuple[str, int]) -> None:
+    client_ip, client_port = addr
+    conn.settimeout(5.0)
+    try:
+        raw_req = conn.recv(4096).decode("utf-8", errors="replace")
+        lines = raw_req.splitlines()
+        request_line = lines[0] if lines else "<empty request>"
+        if request_line.startswith("POST "):
+            body = raw_req.split("\r\n\r\n", 1)[1] if "\r\n\r\n" in raw_req else ""
+            payload = f"{request_line} | creds={unquote_plus(body.strip())}"
+            conn.sendall(HTTP_DENIED_PAGE)
+        else:
+            payload = request_line
+            conn.sendall(HTTP_LOGIN_PAGE)
+    except (socket.timeout, ConnectionResetError, BrokenPipeError):
+        payload = "<http probe / timeout>"
+    finally:
+        conn.close()
+    log_alert("fake-http-admin", client_ip, client_port, payload)
+
+def _serve_tcp(host: str, port: int, handler, label: str) -> None:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server.bind((host, port))
+        server.listen(15)
+        print(f"[*] SentinelNet {label} listening on {host}:{port}...")
+        while True:
+            conn, addr = server.accept()
+            threading.Thread(target=handler, args=(conn, addr), daemon=True).start()
+
+def start_honeypot(host: str = HOST, port: int = SSH_PORT) -> None:
+    _serve_tcp(host, port, handle_ssh_client, "SSH Honeypot")
+
+def start_all_honeypots(
+    host: str = HOST,
+    ssh_port: int = SSH_PORT,
+    http_port: int = HTTP_PORT,
+    telnet_port: int = TELNET_PORT,
+) -> None:
+    threading.Thread(target=_serve_tcp, args=(host, ssh_port, handle_ssh_client, "SSH Honeypot"), daemon=True).start()
+    threading.Thread(target=_serve_tcp, args=(host, http_port, handle_http_client, "HTTP Admin Honeypot"), daemon=True).start()
+    threading.Thread(target=_serve_tcp, args=(host, telnet_port, handle_telnet_client, "Telnet Honeypot"), daemon=True).start()
+
+if __name__ == "__main__":
+    try:
+        start_all_honeypots()
+        threading.Event().wait()
+    except KeyboardInterrupt:
+        print("\n[*] Honeypots stopped.")

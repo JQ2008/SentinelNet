@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>SentinelNet — Interactive SOC</title>
+  <style>
+    body { font-family: system-ui, sans-serif; background: #0b0f17; color: #e2e8f0; margin: 0; padding: 24px; }
+    header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; border-bottom: 1px solid #1e293b; padding-bottom: 16px; margin-bottom: 18px; }
+    h1 { margin: 0; font-size: 1.4rem; color: #38bdf8; }
+    .tabs { display: flex; gap: 8px; margin-bottom: 18px; border-bottom: 1px solid #1e293b; padding-bottom: 10px; }
+    .tab.active { background: #0284c7; border-color: #38bdf8; font-weight: 700; }
+    .toolbar { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; align-items: center; }
+    button, a.btn, select, input { background: #1e293b; color: #f8fafc; border: 1px solid #334155; padding: 8px 12px; border-radius: 6px; font-size: 0.85rem; cursor: pointer; text-decoration: none; }
+    button:hover, a.btn:hover { border-color: #38bdf8; }
+    button.sim { background: #172554; border-color: #1d4ed8; }
+    button.danger { background: #450a0a; border-color: #991b1b; }
+    a.primary { background: #0284c7; border-color: #0284c7; font-weight: 600; }
+    .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(165px, 1fr)); gap: 14px; margin-bottom: 18px; }
+    .card { background: #111827; border: 1px solid #1f2937; border-radius: 8px; padding: 14px; }
+    .card span { display: block; font-size: 0.76rem; color: #94a3b8; text-transform: uppercase; }
+    .card strong { font-size: 1.65rem; color: #f8fafc; }
+    table { width: 100%; border-collapse: collapse; background: #111827; border-radius: 8px; overflow: hidden; }
+    th, td { text-align: left; padding: 11px 14px; border-bottom: 1px solid #1f2937; font-size: 0.88rem; }
+    th { background: #1e293b; color: #94a3b8; }
+    .badge { padding: 3px 8px; border-radius: 4px; font-weight: 700; font-size: 0.75rem; background: #7f1d1d; color: #fecaca; }
+    code { color: #7dd3fc; }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>SentinelNet v2.0 — Security Operations Center</h1>
+      <small style="color:#64748b;">Localhost Control Plane (127.0.0.1) &bull; Session Token Active</small>
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;">
+      <button class="sim" onclick="sim('port_scan')">+ Sim Port Scan</button>
+      <button class="sim" onclick="sim('dns_tunnel')">+ Sim DNS Tunnel</button>
+      <button class="sim" onclick="sim('honeypot')">+ Sim SSH Probe</button>
+      <a class="btn primary" href="/api/report">Export JSON Report</a>
+    </div>
+  </header>
+  <div class="cards">
+    <div class="card"><span>Total Alerts</span><strong id="c-total">0</strong></div>
+    <div class="card"><span>Honeypot Hits</span><strong id="c-hp">0</strong></div>
+    <div class="card"><span>Port Scans</span><strong id="c-scan">0</strong></div>
+    <div class="card"><span>ARP / DNS Threats</span><strong id="c-adv">0</strong></div>
+    <div class="card"><span>Saved PCAPs</span><strong id="c-pcap">0</strong></div>
+  </div>
+  <div class="tabs">
+    <button class="tab active" id="tab-btn-alerts" onclick="switchTab('alerts')">Live Incident Feed</button>
+    <button class="tab" id="tab-btn-arp" onclick="switchTab('arp')">Network ARP Table</button>
+    <button class="tab" id="tab-btn-pcaps" onclick="switchTab('pcaps')">PCAP Evidence Vault</button>
+    <button class="tab" id="tab-btn-defense" onclick="switchTab('defense')">Top Attackers &amp; Allowlist</button>
+  </div>
+  <div id="view-alerts">
+    <div class="toolbar">
+      <select id="filter-type" onchange="refresh()">
+        <option value="ALL">All Threat Types</option>
+        <option value="HONEYPOT_HIT">Honeypot Hits</option>
+        <option value="PORT_SCAN">Port Scans</option>
+        <option value="ARP_SPOOF">ARP Spoofing</option>
+        <option value="DNS_TUNNEL">DNS Tunneling</option>
+      </select>
+      <input id="search-q" placeholder="Filter by IP or payload..." oninput="refresh()" style="min-width:220px;">
+      <button onclick="allowIpPrompt()">+ Allowlist IP</button>
+      <button class="danger" onclick="clearLogs()">Clear Feed</button>
+    </div>
+    <table>
+      <thead><tr><th>Timestamp (UTC)</th><th>Type</th><th>Service</th><th>Source IP</th><th>Details &amp; Forensics</th></tr></thead>
+      <tbody id="rows"></tbody>
+    </table>
+  </div>
+  <div id="view-arp" class="hidden">
+    <table>
+      <thead><tr><th>Discovered IP Address</th><th>Hardware MAC Address</th><th>Status</th></tr></thead>
+      <tbody id="arp-rows"></tbody>
+    </table>
+  </div>
+  <div id="view-pcaps" class="hidden">
+    <table>
+      <thead><tr><th>Evidence Filename</th><th>Captured (UTC)</th><th>Size (KB)</th><th>Wireshark Action</th></tr></thead>
+      <tbody id="pcap-rows"></tbody>
+    </table>
+  </div>
+  <div id="view-defense" class="hidden">
+    <div class="cards">
+      <div class="card"><span>Trusted Allowlist</span><p id="allow-list-box" style="color:#38bdf8;margin:8px 0 0;">None added</p></div>
+      <div class="card"><span>Top Observed Source IPs</span><div id="top-attackers-box" style="margin-top:8px;font-size:0.9rem;">None</div></div>
+    </div>
+  </div>
+  <script>
+    const TOKEN = "__SESSION_TOKEN__";
+    function switchTab(name) {
+      ['alerts', 'arp', 'pcaps', 'defense'].forEach(t => {
+        document.getElementById('view-' + t).classList.toggle('hidden', t !== name);
+        document.getElementById('tab-btn-' + t).classList.toggle('active', t === name);
+      });
+    }
+    async function sim(type) {
+      await fetch('/api/simulate/' + type, { method: 'POST', headers: { 'X-Sentinel-Token': TOKEN } });
+      refresh();
+    }
+    async function allowIpPrompt() {
+      const ip = prompt('Enter IP address to add to trusted allowlist:');
+      if (!ip) return;
+      await fetch('/api/allowlist', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Sentinel-Token': TOKEN }, body: JSON.stringify({ip}) });
+      refresh();
+    }
+    async function clearLogs() {
+      await fetch('/api/alerts/clear', { method: 'POST', headers: { 'X-Sentinel-Token': TOKEN } });
+      refresh();
+    }
+    async function refresh() {
+      const t = document.getElementById('filter-type').value;
+      const q = document.getElementById('search-q').value;
+      const res = await fetch('/api/alerts?threat_type=' + encodeURIComponent(t) + '&q=' + encodeURIComponent(q));
+      const data = await res.json();
+      document.getElementById('c-total').textContent = data.total;
+      document.getElementById('c-hp').textContent = data.by_type.HONEYPOT_HIT || 0;
+      document.getElementById('c-scan').textContent = data.by_type.PORT_SCAN || 0;
+      document.getElementById('c-adv').textContent = (data.by_type.ARP_SPOOF || 0) + (data.by_type.DNS_TUNNEL || 0);
+      document.getElementById('c-pcap').textContent = data.pcaps.length;
+
+      document.getElementById('rows').innerHTML = data.alerts.map(a => {
+        const detail = a.payload || a.query || (a.sample_ports ? 'Ports: ' + a.sample_ports.slice(0, 6).join(', ') : (a.spoofed_mac || ''));
+        let pcapLink = '';
+        if (a.pcap_evidence) {
+          const fname = a.pcap_evidence.split('/').pop();
+          pcapLink = ' <a class="btn" style="padding:2px 7px;font-size:0.75rem;" href="/api/pcap/' + fname + '">Download PCAP</a>';
+        }
+        return '<tr><td>' + (a.timestamp || '').slice(0,19).replace('T',' ') + '</td><td><span class="badge">' + a.type + '</span></td><td>' + (a.service || '-') + '</td><td><code>' + a.source_ip + '</code></td><td>' + detail + pcapLink + '</td></tr>';
+      }).join('');
+
+      document.getElementById('arp-rows').innerHTML = data.arp_table.length
+        ? data.arp_table.map(r => '<tr><td><code>' + r.ip + '</code></td><td><code>' + r.mac + '</code></td><td>Verified Baseline</td></tr>').join('')
+        : '<tr><td colspan="3">No ARP replies observed yet (run with --iface wlan0 for LAN discovery)</td></tr>';
+
+      document.getElementById('pcap-rows').innerHTML = data.pcaps.length
+        ? data.pcaps.map(p => '<tr><td><code>' + p.filename + '</code></td><td>' + p.modified + '</td><td>' + p.size_kb + ' KB</td><td><a class="btn" style="padding:3px 9px;font-size:0.78rem;" href="/api/pcap/' + p.filename + '">Download .pcap</a></td></tr>').join('')
+        : '<tr><td colspan="4">No PCAP captures saved yet</td></tr>';
+
+      document.getElementById('allow-list-box').textContent = data.allowlist.length ? data.allowlist.join(', ') : '127.0.0.1 (System Default)';
+      document.getElementById('top-attackers-box').innerHTML = data.top_attackers.map(pair => '<div><code>' + pair[0] + '</code> &mdash; ' + pair[1] + ' events</div>').join('') || 'None';
+    }
+    refresh();
+    setInterval(refresh, 2500);
+  </script>
+</body>
+</html>
