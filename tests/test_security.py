@@ -277,3 +277,74 @@ def test_ansi_control_chars_stripped_from_logs(tmp_path, monkeypatch):
     logged = log_file.read_text(encoding="utf-8")
     assert "\x1b" not in logged
     assert "evil[31minjected" in logged
+
+
+def test_firewall_ttl_reaper_unblocks_expired_ip(tmp_path, monkeypatch):
+    monkeypatch.setattr(responder, "ALLOWLIST_FILE", tmp_path / "allowlist.json")
+    responder.reset_blocked_cache()
+    cmds = []
+    monkeypatch.setattr(responder.subprocess, "run", lambda cmd, **kw: cmds.append(cmd))
+
+    res = responder.block_ip("203.0.113.77", dry_run=False, ttl_seconds=10)
+    assert res.action == "BLOCKED"
+    assert len(responder.get_active_blocks()) == 1
+
+    # Advance clock past expiration and run reaper
+    future = time.monotonic() + 20.0
+    expired = responder.reap_expired_blocks(now=future)
+    assert expired == ["203.0.113.77"]
+    assert responder.get_active_blocks() == []
+    assert any("delete" in c for c in cmds)
+
+
+def test_web_soc_manual_block_and_unblock_endpoints(tmp_path, monkeypatch):
+    monkeypatch.setattr(responder, "ALLOWLIST_FILE", tmp_path / "allowlist.json")
+    monkeypatch.setattr(web, "ACTIVE_BLOCK_MODE", True)
+    responder.reset_blocked_cache()
+    monkeypatch.setattr(responder.subprocess, "run", lambda cmd, **kw: None)
+
+    client = TestClient(web.app)
+    headers = {"X-Sentinel-Token": web.SESSION_TOKEN}
+
+    blk = client.post("/api/block", json={"ip": "203.0.113.88", "ttl_seconds": 300}, headers=headers)
+    assert blk.status_code == 200
+    assert blk.json()["action"] == "BLOCKED"
+
+    # Loopback must still be rejected by manual block endpoint
+    loop = client.post("/api/block", json={"ip": "127.0.0.1"}, headers=headers)
+    assert loop.status_code == 400
+
+    unblk = client.post("/api/unblock", json={"ip": "203.0.113.88"}, headers=headers)
+    assert unblk.status_code == 200
+    assert unblk.json()["action"] == "UNBLOCKED"
+
+
+def test_multi_stage_intrusion_chain_correlation(tmp_path, monkeypatch):
+    from src import correlator
+    log_file = tmp_path / "alerts.jsonl"
+    monkeypatch.setattr(honeypot, "LOG_FILE", log_file)
+    correlator.reset_correlator()
+
+    assert correlator.record_tactic("198.51.100.44", "PORT_SCAN") is None
+    honeypot.log_alert("fake-ssh", "198.51.100.44", 5555, "SSH-2.0-Scanner")
+
+    alerts = [json.loads(line) for line in log_file.read_text().splitlines()]
+    types = [a["type"] for a in alerts]
+    assert "HONEYPOT_HIT" in types
+    assert "INTRUSION_CHAIN" in types
+    chain = [a for a in alerts if a["type"] == "INTRUSION_CHAIN"][0]
+    assert chain["severity"] == "CRITICAL"
+
+
+def test_offline_threat_intel_cidr_enrichment(tmp_path, monkeypatch):
+    from src import enrichment
+    intel_file = tmp_path / "threat_intel.json"
+    intel_file.write_text('{"feeds": [{"cidr": "198.51.100.0/24", "tag": "KNOWN_SCANNER_NET"}]}', encoding="utf-8")
+    monkeypatch.setattr(enrichment, "INTEL_FILE", intel_file)
+    enrichment.reset_intel_cache()
+
+    alert = {"type": "PORT_SCAN", "severity": "MEDIUM", "source_ip": "198.51.100.25"}
+    enrichment.enrich_alert(alert)
+    assert alert["known_bad"] is True
+    assert "KNOWN_SCANNER_NET" in alert["intel_tags"]
+    assert alert["severity"] == "HIGH"

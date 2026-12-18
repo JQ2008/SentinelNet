@@ -32,7 +32,7 @@
 <body>
   <header>
     <div>
-      <h1>SentinelNet v2.0 — Security Operations Center</h1>
+      <h1>SentinelNet v2.2 — Security Operations Center</h1>
       <small style="color:#64748b;">Localhost Control Plane (127.0.0.1) &bull; Session Token Active</small>
     </div>
     <div style="display:flex;gap:8px;flex-wrap:wrap;">
@@ -53,7 +53,7 @@
     <button class="tab active" id="tab-btn-alerts" onclick="switchTab('alerts')">Live Incident Feed</button>
     <button class="tab" id="tab-btn-arp" onclick="switchTab('arp')">Network ARP Table</button>
     <button class="tab" id="tab-btn-pcaps" onclick="switchTab('pcaps')">PCAP Evidence Vault</button>
-    <button class="tab" id="tab-btn-defense" onclick="switchTab('defense')">Top Attackers &amp; Allowlist</button>
+    <button class="tab" id="tab-btn-defense" onclick="switchTab('defense')">Firewall, Attackers &amp; Allowlist</button>
   </div>
   <div id="view-alerts">
     <div class="toolbar">
@@ -63,13 +63,14 @@
         <option value="PORT_SCAN">Port Scans</option>
         <option value="ARP_SPOOF">ARP Spoofing</option>
         <option value="DNS_TUNNEL">DNS Tunneling</option>
+        <option value="INTRUSION_CHAIN">Intrusion Chains</option>
       </select>
       <input id="search-q" placeholder="Filter by IP or payload..." oninput="refresh()" style="min-width:220px;">
       <button onclick="allowIpPrompt()">+ Allowlist IP</button>
       <button class="danger" onclick="clearLogs()">Clear Feed</button>
     </div>
     <table>
-      <thead><tr><th>Timestamp (UTC)</th><th>Type</th><th>Service</th><th>Source IP</th><th>Details &amp; Forensics</th></tr></thead>
+      <thead><tr><th>Timestamp (UTC)</th><th>Type</th><th>Service</th><th>Source IP</th><th>Details &amp; Response Actions</th></tr></thead>
       <tbody id="rows"></tbody>
     </table>
   </div>
@@ -87,6 +88,7 @@
   </div>
   <div id="view-defense" class="hidden">
     <div class="cards">
+      <div class="card"><span>Active Firewall Blocks (TTL)</span><div id="active-blocks-box" style="margin-top:8px;font-size:0.9rem;">None active</div></div>
       <div class="card"><span>Trusted Allowlist</span><p id="allow-list-box" style="color:#38bdf8;margin:8px 0 0;">None added</p></div>
       <div class="card"><span>Top Observed Source IPs</span><div id="top-attackers-box" style="margin-top:8px;font-size:0.9rem;">None</div></div>
     </div>
@@ -136,6 +138,28 @@
       refresh();
     }
 
+    async function blockIpAction(ip) {
+      const res = await fetch('/api/block', {
+        method: 'POST',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ ip })
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        alert('Block skipped: ' + (err.detail || res.status));
+      }
+      refresh();
+    }
+
+    async function unblockIpAction(ip) {
+      await fetch('/api/unblock', {
+        method: 'POST',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ ip })
+      });
+      refresh();
+    }
+
     async function allowIpPrompt() {
       const ip = prompt('Enter IP address to add to trusted allowlist:');
       if (!ip) return;
@@ -152,7 +176,7 @@
       refresh();
     }
 
-    function renderAlerts(alerts) {
+    function renderAlerts(alerts, blockedSet) {
       const tbody = document.getElementById('rows');
       const rows = alerts.map(a => {
         const tr = document.createElement('tr');
@@ -170,7 +194,7 @@
         tr.appendChild(tdIp);
 
         const tdDetail = document.createElement('td');
-        const detail = a.payload || a.query || (a.sample_ports ? 'Ports: ' + a.sample_ports.slice(0, 6).join(', ') : (a.spoofed_mac || ''));
+        const detail = a.summary || a.payload || a.query || (a.sample_ports ? 'Ports: ' + a.sample_ports.slice(0, 6).join(', ') : (a.spoofed_mac || ''));
         tdDetail.appendChild(document.createTextNode(String(detail)));
 
         if (a.pcap_evidence) {
@@ -179,6 +203,14 @@
           btn.type = 'button';
           btn.addEventListener('click', () => downloadFile('/api/pcap/' + encodeURIComponent(fname), fname));
           tdDetail.appendChild(btn);
+        }
+
+        if (a.source_ip && a.type !== 'ARP_SPOOF' && a.auto_block !== false) {
+          const isBlocked = blockedSet.has(a.source_ip);
+          const blkBtn = el('button', isBlocked ? 'Unblock IP' : 'Block IP', isBlocked ? 'sm' : 'sm danger');
+          blkBtn.type = 'button';
+          blkBtn.addEventListener('click', () => isBlocked ? unblockIpAction(a.source_ip) : blockIpAction(a.source_ip));
+          tdDetail.appendChild(blkBtn);
         }
         tr.appendChild(tdDetail);
         return tr;
@@ -233,6 +265,27 @@
       tbody.replaceChildren(...rows);
     }
 
+    function renderActiveBlocks(blocks) {
+      const box = document.getElementById('active-blocks-box');
+      if (!blocks.length) {
+        box.textContent = 'None active';
+        return;
+      }
+      const items = blocks.map(b => {
+        const div = document.createElement('div');
+        div.style.marginBottom = '6px';
+        div.appendChild(el('code', b.ip));
+        const ttlText = b.remaining_seconds !== null ? ' (' + b.remaining_seconds + 's left)' : ' (permanent)';
+        div.appendChild(document.createTextNode(ttlText));
+        const btn = el('button', 'Unblock', 'sm');
+        btn.type = 'button';
+        btn.addEventListener('click', () => unblockIpAction(b.ip));
+        div.appendChild(btn);
+        return div;
+      });
+      box.replaceChildren(...items);
+    }
+
     function renderTopAttackers(topAttackers) {
       const box = document.getElementById('top-attackers-box');
       if (!topAttackers.length) {
@@ -262,9 +315,12 @@
       document.getElementById('c-adv').textContent = (data.by_type.ARP_SPOOF || 0) + (data.by_type.DNS_TUNNEL || 0);
       document.getElementById('c-pcap').textContent = data.pcaps.length;
 
-      renderAlerts(data.alerts || []);
+      const blocks = data.active_blocks || [];
+      const blockedSet = new Set(blocks.map(b => b.ip));
+      renderAlerts(data.alerts || [], blockedSet);
       renderArp(data.arp_table || []);
       renderPcaps(data.pcaps || []);
+      renderActiveBlocks(blocks);
       document.getElementById('allow-list-box').textContent = data.allowlist.length
         ? data.allowlist.join(', ')
         : '127.0.0.1 (System Default)';

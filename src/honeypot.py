@@ -1,3 +1,5 @@
+from src import enrichment
+from src import correlator
 import json
 import logging
 import os
@@ -93,7 +95,7 @@ def log_alert(service: str, client_ip: str, client_port: int, payload: str) -> N
     clean_service = sanitize_payload(service, max_len=32)
     clean_ip = sanitize_payload(client_ip, max_len=45)
     clean_payload = sanitize_payload(payload, max_len=256)
-    alert = {
+    alert = enrichment.enrich_alert({
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "type": "HONEYPOT_HIT",
         "severity": "MEDIUM",
@@ -101,9 +103,14 @@ def log_alert(service: str, client_ip: str, client_port: int, payload: str) -> N
         "source_ip": clean_ip,
         "source_port": int(client_port),
         "payload": clean_payload,
-    }
+    })
     print(f"\033[91m[ALERT][{clean_service}]\033[0m Hit from {clean_ip}:{client_port} | Data: {clean_payload!r}")
-    _get_alert_logger().info(json.dumps(alert))
+    logger = _get_alert_logger()
+    logger.info(json.dumps(alert))
+    chain = correlator.record_tactic(clean_ip, "HONEYPOT_HIT")
+    if chain:
+        print(f"\033[95m[CRITICAL][INTRUSION_CHAIN]\033[0m {clean_ip}: {chain['summary']}")
+        logger.info(json.dumps(chain))
 
 
 def handle_ssh_client(conn: socket.socket, addr: tuple[str, int]) -> None:
