@@ -33,7 +33,7 @@ python3 -m venv venv
 source venv/bin/activate
 pip install -r requirements.txt
 
-# Run the automated security & packet-synthesis test suite (37 tests, no root required)
+# Run the automated security & packet-synthesis test suite (39 tests, no root required)
 pytest -v
 
 # Start the unified CLI dashboard + Web SOC on loopback (safe dry-run mode)
