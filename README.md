@@ -12,7 +12,7 @@ SentinelNet combines real-time packet dissection (`scapy`), low-interaction dece
 - **Per-Label Shannon Entropy DNS Tunneling Detector (`src/detector.py`):** Evaluates individual subdomain labels on UDP port `53` for high entropy (H >= 3.7 bits) indicative of covert data exfiltration or C2 beaconing.
 - **Source-Filtered PCAP Flight Recorder (`src/detector.py`):** Maintains a bounded 500-packet ring buffer in memory and dumps collision-free, microsecond-stamped `.pcap` files (`logs/evidence/*.pcap`) filtered strictly to packets matching the triggering IP.
 - **Low-Interaction Protocol Emulators (`src/honeypot.py`):** Emulates an SSH banner (`2222`), an HTTP Gateway Login page (`8080`), and a Telnet login prompt (`2323`)—not full OS daemons—bound to `127.0.0.1` by default, with automatic password redaction (`[REDACTED]`), `5.0s` socket timeouts, connection semaphores, and rotating `0o600` logs.
-- **Event-Driven Cross-Platform Firewall Response (`src/responder.py` & `src/cli.py`):** Validates attacker IPs against local interface addresses and a shared CLI/Web allowlist (`logs/allowlist.json`), deduplicating active rules so each IP is blocked at most once per session (`--dry-run` by default).
+- **Event-Driven Cross-Platform Firewall Response (`src/responder.py` & `src/cli.py`):** Dynamically detects the host firewall backend (`ufw`/`iptables` on Linux, `netsh` on Windows), excludes `ARP_SPOOF` alerts from automatic IP blocking to prevent gateway self-DoS, caps active rules against spoofed SYN floods (`250` max, `30/min`), and deduplicates active blocks per session (`--dry-run` by default).
 - **Dual Live Dashboards (`src/cli.py` & `src/web.py`):** Provides both a real-time `rich` CLI dashboard and an optional `--web` FastAPI Security Operations Center (`http://127.0.0.1:8000`) with per-session `X-Sentinel-Token` authentication across all read and write routes, strict DOM `textContent` rendering (zero `innerHTML`), ARP/PCAP inspection tabs, and one-click JSON incident report export.
 
 ## Quick Start
@@ -25,7 +25,7 @@ python3 -m venv venv
 source venv/bin/activate
 pip install -r requirements.txt
 
-# Run the automated security test suite (16 tests, no root required)
+# Run the automated security test suite (21 tests, no root required)
 pytest -v
 
 # Start the unified CLI dashboard + Web SOC on loopback (safe dry-run mode)
@@ -55,7 +55,8 @@ python -m src.cli --web
 - `--expose-lan`: Bind decoy listeners to `0.0.0.0` across all interfaces (use only on isolated lab networks you control).
 - `--honeypot-port <port>`: Port for the SSH-banner emulator (default: `2222`; HTTP runs on `8080`, Telnet on `2323`).
 - `--web`: Launch the FastAPI Web SOC UI at `http://127.0.0.1:8000`.
-- `--active-block`: Enable live OS firewall blocking (`ufw` / `netsh`, disabled by default).
+- `--active-block`: Enable live OS firewall blocking (`ufw`/`iptables` on Linux, `netsh` on Windows; disabled by default).
+- `--cleanup-on-exit`: Remove session-added firewall rules cleanly when exiting.
 
 ## Project Structure
 ```text
@@ -68,6 +69,7 @@ sentinelnet/
 │   ├── responder.py    # Shared-allowlist, idempotent UFW/Netsh firewall responder
 │   └── web.py          # Token-authenticated FastAPI Web SOC & path-validated PCAP API
 ├── tests/
+│   ├── conftest.py
 │   └── test_security.py
 ├── SECURITY.md
 ├── pyproject.toml
