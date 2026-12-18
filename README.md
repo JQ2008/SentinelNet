@@ -23,7 +23,7 @@ SentinelNet inspects TCP, ARP, and DNS packets with `scapy`, runs low-interactio
 - **Encrypted DNS & Low-Interaction Honeypots:** DNS inspection covers plaintext UDP port `53` (not DoH/DoT), and the SSH/HTTP/Telnet listeners are banner/form emulators rather than full protocol daemons.
 - **OS Firewall Reconciliation:** Persisted state tracks SentinelNet-owned rule IDs across restarts, but external manual edits made directly via `ufw`/`iptables`/`netsh` outside SentinelNet are not continuously polled.
 
-- **Local Evidence Manifest Trust Boundary:** `logs/evidence/manifest.jsonl` uses a host-local HMAC key (`logs/evidence/.manifest_key`) to detect accidental or unauthorized local tampering; an attacker with root/write access to the evidence directory could regenerate both key and manifest, so ship or externally sign exports for independent chain of custody.
+- **Local Evidence Manifest Trust Boundary:** `logs/evidence/manifest.jsonl` uses a host-local HMAC key (`logs/.manifest_key`) to detect accidental or unauthorized local tampering; an attacker with root/write access to the evidence directory could regenerate both key and manifest, so ship or externally sign exports for independent chain of custody.
 
 ## Quick Start
 ```bash

@@ -345,6 +345,10 @@ def main() -> None:
         console.print("[bold red][!] ERROR: --block-ttl must be >= 0 (use 0 for permanent session blocks).[/bold red]")
         sys.exit(2)
 
+    bind_host = "0.0.0.0" if args.expose_lan else args.honeypot_host
+    if bind_host == "0.0.0.0":
+        console.print("[bold yellow][!] WARNING: Honeypots bound to 0.0.0.0 (all interfaces). Ensure network isolation.[/bold yellow]")
+
     cfg_errors = validate_startup_config(bind_host, args.honeypot_port, web_enabled=args.web)
     if cfg_errors:
         for err in cfg_errors:
@@ -368,9 +372,6 @@ def main() -> None:
             f"{len(reconciled['expired'])} expired/reaped, {len(reconciled['retained'])} retained.[/bold cyan]"
         )
 
-    bind_host = "0.0.0.0" if args.expose_lan else args.honeypot_host
-    if bind_host == "0.0.0.0":
-        console.print("[bold yellow][!] WARNING: Honeypots bound to 0.0.0.0 (all interfaces). Ensure network isolation.[/bold yellow]")
 
     stop_event = threading.Event()
     signal.signal(signal.SIGINT, lambda *_: stop_event.set())
