@@ -348,3 +348,67 @@ def test_offline_threat_intel_cidr_enrichment(tmp_path, monkeypatch):
     assert alert["known_bad"] is True
     assert "KNOWN_SCANNER_NET" in alert["intel_tags"]
     assert alert["severity"] == "HIGH"
+
+def test_firewall_state_persistence_and_startup_reconciliation(tmp_path, monkeypatch):
+    state_file = tmp_path / "firewall_state.json"
+    monkeypatch.setattr(responder, "STATE_FILE", state_file)
+    monkeypatch.setattr(responder, "ALLOWLIST_FILE", tmp_path / "allowlist.json")
+    responder.reset_blocked_cache(clear_state_file=True)
+
+    cmds = []
+    monkeypatch.setattr(responder.subprocess, "run", lambda cmd, **kw: cmds.append(cmd))
+
+    assert responder.block_ip("203.0.113.21", dry_run=False, ttl_seconds=600).action == "BLOCKED"
+    assert responder.block_ip("203.0.113.22", dry_run=False, ttl_seconds=1).action == "BLOCKED"
+    assert state_file.exists()
+
+    # Simulate process restart where 203.0.113.22 expired while offline
+    raw = json.loads(state_file.read_text(encoding="utf-8"))
+    raw["blocks"]["203.0.113.22"] = time.time() - 10.0
+    state_file.write_text(json.dumps(raw), encoding="utf-8")
+
+    responder.reset_blocked_cache(clear_state_file=False)
+    result = responder.reconcile_persisted_blocks(path=state_file, dry_run=False)
+    assert result["restored"] == ["203.0.113.21"]
+    assert result["expired"] == ["203.0.113.22"]
+    assert any("delete" in c and "203.0.113.22" in " ".join(c) for c in cmds)
+
+def test_unified_firewall_backend_refuses_when_unavailable(monkeypatch):
+    monkeypatch.setattr(responder.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(responder.shutil, "which", lambda name: None)
+    assert responder.get_firewall_backend() == "None (Unavailable)"
+    res = responder.block_ip("203.0.113.30", dry_run=False)
+    assert res.action == "UNAVAILABLE"
+
+def test_confidence_based_autoblock_holds_spoofable_single_alerts(monkeypatch):
+    from src import cli
+    cli.reset_response_state()
+    blocked = []
+    monkeypatch.setattr(responder, "block_ip", lambda ip, **kw: blocked.append(ip) or responder.BlockResult(ip, "BLOCKED", "ok"))
+
+    # Single stateless DNS alert must be held
+    assert cli.evaluate_alert_response({"type": "DNS_TUNNEL", "source_ip": "198.51.100.40"}, dry_run=False) == "CONFIDENCE_HOLD"
+    assert blocked == []
+
+    # First uncorroborated PORT_SCAN must be held; second corroborating scan blocks
+    assert cli.evaluate_alert_response({"type": "PORT_SCAN", "source_ip": "198.51.100.41"}, dry_run=False, now=100.0) == "CONFIDENCE_HOLD"
+    assert blocked == []
+    assert cli.evaluate_alert_response({"type": "PORT_SCAN", "source_ip": "198.51.100.41"}, dry_run=False, now=120.0) == "BLOCKED"
+    assert blocked == ["198.51.100.41"]
+
+def test_web_soc_rejects_query_param_tokens_and_negative_ttl():
+    import pytest
+    client = TestClient(web.app)
+    assert client.get(f"/api/alerts?token={web.SESSION_TOKEN}").status_code == 403
+    assert client.get(f"/api/report?token={web.SESSION_TOKEN}").status_code == 403
+    assert client.get(f"/api/pcap/test.pcap?token={web.SESSION_TOKEN}").status_code == 403
+
+    with pytest.raises(ValueError):
+        responder.block_ip("203.0.113.90", dry_run=True, ttl_seconds=-5)
+
+    resp = client.post(
+        "/api/block",
+        json={"ip": "203.0.113.90", "ttl_seconds": -5},
+        headers={"X-Sentinel-Token": web.SESSION_TOKEN},
+    )
+    assert resp.status_code == 400
