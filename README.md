@@ -12,6 +12,8 @@ SentinelNet combines real-time packet dissection (`scapy`), low-interaction dece
 - **Per-Label Shannon Entropy DNS Tunneling Detector (`src/detector.py`):** Evaluates individual subdomain labels on UDP port `53` for high entropy (H >= 3.7 bits) indicative of covert data exfiltration or C2 beaconing.
 - **Multi-Stage Intrusion Chain Correlator (`src/correlator.py`):** Correlates per-IP tactics over a sliding 5-minute window and escalates multi-stage attacks (e.g., `PORT_SCAN` -> `HONEYPOT_HIT`) into `CRITICAL` `INTRUSION_CHAIN` alerts.
 - **Offline Threat-Intel CIDR Enrichment (`src/enrichment.py`):** Matches source IPs against local CIDR indicator feeds (`data/threat_intel.json`), tagging `[KNOWN_BAD]` hits and escalating severity automatically.
+- **Multi-Stage Intrusion Chain Correlator (`src/correlator.py`):** Correlates per-IP tactics over a sliding 5-minute window and escalates multi-stage attacks (e.g., `PORT_SCAN` -> `HONEYPOT_HIT`) into `CRITICAL` `INTRUSION_CHAIN` alerts.
+- **Offline Threat-Intel CIDR Enrichment (`src/enrichment.py`):** Matches source IPs against local CIDR indicator feeds (`data/threat_intel.json`), tagging `[KNOWN_BAD]` hits and escalating severity automatically.
 - **Source-Filtered PCAP Flight Recorder (`src/detector.py`):** Maintains a bounded 500-packet ring buffer in memory and dumps collision-free, microsecond-stamped `.pcap` files (`logs/evidence/*.pcap`) filtered strictly to packets matching the triggering IP.
 - **Low-Interaction Protocol Emulators (`src/honeypot.py`):** Emulates an SSH banner (`2222`), an HTTP Gateway Login page (`8080`), and a Telnet login prompt (`2323`)—not full OS daemons—bound to `127.0.0.1` by default, with automatic password redaction (`[REDACTED]`), `5.0s` socket timeouts, connection semaphores, and rotating `0o600` logs.
 - **Event-Driven Cross-Platform Firewall Response (`src/responder.py` & `src/cli.py`):** Dynamically detects the host firewall backend (`ufw`/`iptables` on Linux, `netsh` on Windows), excludes `ARP_SPOOF` alerts from automatic IP blocking to prevent gateway self-DoS, caps active rules against spoofed SYN floods (`250` max, `30/min`), automatically unblocks expired rules via a background TTL reaper (`--block-ttl 900`), and deduplicates active blocks per session (`--dry-run` by default).
@@ -59,6 +61,7 @@ python -m src.cli --web
 - `--web`: Launch the FastAPI Web SOC UI at `http://127.0.0.1:8000`.
 - `--active-block`: Enable live OS firewall blocking (`ufw`/`iptables` on Linux, `netsh` on Windows; disabled by default).
 - `--block-ttl <sec>`: Auto-unblock TTL in seconds (default: `900` / 15 minutes; `0` = permanent for session).
+- `--block-ttl <sec>`: Auto-unblock TTL in seconds (default: `900` / 15 minutes; `0` = permanent for session).
 - `--cleanup-on-exit`: Remove session-added firewall rules cleanly when exiting.
 
 ## Project Structure
@@ -66,11 +69,14 @@ python -m src.cli --web
 sentinelnet/
 ├── data/
 │   └── threat_intel.json # Offline CIDR threat-intelligence feeds
+├── data/
+│   └── threat_intel.json # Offline CIDR threat-intelligence feeds
 ├── src/
 │   ├── cli.py          # Unified Rich terminal dashboard, TTL reaper & responder loop
 │   ├── correlator.py   # Sliding-window multi-stage attack chain correlator
 │   ├── dashboard.html  # DOM-safe (textContent) multi-tab Web SOC front-end
 │   ├── detector.py     # Scapy TCP SYN, ARP baseline, per-label DNS entropy & PCAP recorder
+│   ├── enrichment.py   # Zero-dependency offline CIDR threat-intel enrichment
 │   ├── enrichment.py   # Zero-dependency offline CIDR threat-intel enrichment
 │   ├── honeypot.py     # Low-interaction SSH, HTTP & Telnet protocol emulators with redaction
 │   ├── responder.py    # Shared-allowlist, idempotent UFW/Netsh firewall responder
