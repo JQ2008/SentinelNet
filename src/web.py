@@ -4,12 +4,12 @@ import json
 import secrets
 import threading
 import time
-from collections import Counter, defaultdict, deque
+from collections import Counter, OrderedDict, deque
 from datetime import datetime, timezone
 from pathlib import Path
 from fastapi import Cookie, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 try:
     from scapy.all import IP, TCP, UDP, DNS, DNSQR
@@ -24,10 +24,15 @@ SESSION_TOKEN = secrets.token_urlsafe(24)
 ACTIVE_BLOCK_MODE = False
 BLOCK_TTL_SECONDS = responder.DEFAULT_BLOCK_TTL
 
+SESSION_TTL_SECONDS = 3600.0
+MAX_SESSIONS = 32
+MAX_RATE_CLIENTS = 2048
+
 _RATE_LOCK = threading.Lock()
-_REQUEST_TIMES: dict[str, deque[float]] = defaultdict(deque)
-_FAILED_LOGINS: dict[str, deque[float]] = defaultdict(deque)
-_SESSIONS: dict[str, str] = {}  # session_cookie_id -> csrf_token
+_REQUEST_TIMES: OrderedDict[str, deque[float]] = OrderedDict()
+_FAILED_LOGINS: OrderedDict[str, deque[float]] = OrderedDict()
+# Maps session_cookie_id -> {"csrf": str, "expires_mono": float}
+_SESSIONS: OrderedDict[str, dict] = OrderedDict()
 
 app = FastAPI(title="SentinelNet Interactive Web SOC")
 
@@ -40,27 +45,52 @@ input{width:100%;box-sizing:border-box;padding:10px;background:#1e293b;border:1p
 button{width:100%;padding:10px;background:#0284c7;border:none;border-radius:6px;color:#fff;font-weight:600;cursor:pointer}
 .err{color:#fca5a5;font-size:0.82rem;margin-top:10px}</style></head>
 <body><div class="box"><h2>SentinelNet SOC</h2><p>Enter the local startup session token (saved to logs/.session_token).</p>
-<form id="f"><input id="tok" type="password" placeholder="Session Token" required autocomplete="off">
+<form id="f"><input id="tok" type="password" maxlength="256" placeholder="Session Token" required autocomplete="off">
 <button type="submit">Unlock Dashboard</button><div id="err" class="err"></div></form></div>
 <script>document.getElementById('f').addEventListener('submit',async e=>{e.preventDefault();
 const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:document.getElementById('tok').value})});
 if(r.ok){window.location.reload();}else{document.getElementById('err').textContent='Invalid token or rate limited.';}});</script></body></html>"""
 
 class IpAction(BaseModel):
-    ip: str
+    ip: str = Field(..., max_length=64)
     ttl_seconds: int | None = None
 
 class LoginRequest(BaseModel):
-    token: str
+    token: str = Field(..., min_length=1, max_length=256)
+
+def _track_rate_bucket(store: OrderedDict[str, deque[float]], key: str, now: float) -> deque[float]:
+    dq = store.get(key)
+    if dq is None:
+        while len(store) >= MAX_RATE_CLIENTS:
+            store.popitem(last=False)
+        dq = deque()
+        store[key] = dq
+    else:
+        store.move_to_end(key)
+    while dq and (now - dq[0]) > 60.0:
+        dq.popleft()
+    return dq
+
+def _get_valid_session(session_id: str | None) -> dict | None:
+    if not session_id:
+        return None
+    now = time.monotonic()
+    with _RATE_LOCK:
+        meta = _SESSIONS.get(session_id)
+        if meta is None:
+            return None
+        if now >= meta["expires_mono"]:
+            _SESSIONS.pop(session_id, None)
+            return None
+        _SESSIONS.move_to_end(session_id)
+        return dict(meta)
 
 @app.middleware("http")
 async def security_headers_and_rate_limit(request: Request, call_next):
     client_ip = request.client.host if request.client else "unknown"
     now = time.monotonic()
     with _RATE_LOCK:
-        dq = _REQUEST_TIMES[client_ip]
-        while dq and (now - dq[0]) > 60.0:
-            dq.popleft()
+        dq = _track_rate_bucket(_REQUEST_TIMES, client_ip, now)
         if len(dq) >= 120:
             return JSONResponse(status_code=429, content={"detail": "Rate limit exceeded"})
         dq.append(now)
@@ -71,56 +101,53 @@ async def security_headers_and_rate_limit(request: Request, call_next):
     response.headers["X-Content-Type-Options"] = "nosniff"
     return response
 
-def _is_authenticated_session(session_id: str | None) -> bool:
-    if not session_id:
-        return False
-    with _RATE_LOCK:
-        return session_id in _SESSIONS
-
 def verify_auth(
     x_sentinel_token: str | None = None,
     sentinel_session: str | None = None,
     require_csrf_for_cookie: bool = True,
 ) -> None:
-    # 1. Direct API header auth (CLI / programmatic clients)
+    sess = _get_valid_session(sentinel_session)
     if x_sentinel_token:
         provided = x_sentinel_token.encode("utf-8")
         if hmac.compare_digest(provided, SESSION_TOKEN.encode("utf-8")):
             return
-        with _RATE_LOCK:
-            expected_csrf = _SESSIONS.get(sentinel_session or "")
-        if expected_csrf and hmac.compare_digest(provided, expected_csrf.encode("utf-8")):
+        if sess and hmac.compare_digest(provided, sess["csrf"].encode("utf-8")):
             return
 
-    # 2. Cookie-only allowed only on safe GETs when CSRF header isn't mandatory
-    if not require_csrf_for_cookie and _is_authenticated_session(sentinel_session):
+    if not require_csrf_for_cookie and sess is not None:
         return
 
     raise HTTPException(status_code=403, detail="Unauthorized: valid session or X-Sentinel-Token required")
 
 def read_alerts(limit: int = 200) -> tuple[list[dict], int]:
-    if not LOG_FILE.exists():
-        return [], 0
+    candidates = [Path(f"{LOG_FILE}.1"), LOG_FILE]
     alerts = []
     corrupted = 0
-    for line in LOG_FILE.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
+    for path in candidates:
+        if not path.exists():
             continue
         try:
-            obj = json.loads(line)
-            if isinstance(obj, dict):
-                alerts.append(obj)
-            else:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            if not line.strip():
+                continue
+            try:
+                obj = json.loads(line)
+                if isinstance(obj, dict):
+                    alerts.append(obj)
+                else:
+                    corrupted += 1
+            except json.JSONDecodeError:
                 corrupted += 1
-        except json.JSONDecodeError:
-            corrupted += 1
     return list(reversed(alerts[-limit:])), corrupted
 
 def list_pcaps() -> list[dict]:
     if not detector.EVIDENCE_DIR.exists():
         return []
     entries = []
-    for p in sorted(detector.EVIDENCE_DIR.glob("*.pcap"), key=lambda x: x.name, reverse=True)[:50]:
+    for p in sorted(detector.EVIDENCE_DIR.glob("20*.pcap"), key=lambda x: x.name, reverse=True)[:50]:
         try:
             st = p.stat()
             entries.append({
@@ -137,29 +164,41 @@ def login(payload: LoginRequest, request: Request, response: Response):
     client_ip = request.client.host if request.client else "unknown"
     now = time.monotonic()
     with _RATE_LOCK:
-        fails = _FAILED_LOGINS[client_ip]
-        while fails and (now - fails[0]) > 60.0:
-            fails.popleft()
+        fails = _track_rate_bucket(_FAILED_LOGINS, client_ip, now)
         if len(fails) >= 5:
             raise HTTPException(status_code=429, detail="Too many failed login attempts")
 
     if not payload.token or not hmac.compare_digest(payload.token.encode("utf-8"), SESSION_TOKEN.encode("utf-8")):
         with _RATE_LOCK:
-            _FAILED_LOGINS[client_ip].append(now)
+            _track_rate_bucket(_FAILED_LOGINS, client_ip, now).append(now)
         raise HTTPException(status_code=403, detail="Invalid session token")
 
     session_id = secrets.token_urlsafe(24)
     csrf_token = secrets.token_urlsafe(16)
     with _RATE_LOCK:
-        _SESSIONS[session_id] = csrf_token
+        while len(_SESSIONS) >= MAX_SESSIONS:
+            _SESSIONS.popitem(last=False)
+        _SESSIONS[session_id] = {"csrf": csrf_token, "expires_mono": now + SESSION_TTL_SECONDS}
+
+    is_https = request.url.scheme == "https" or request.headers.get("x-forwarded-proto", "").lower() == "https"
     response.set_cookie(
         key="sentinel_session",
         value=session_id,
         httponly=True,
         samesite="strict",
+        secure=is_https,
+        max_age=int(SESSION_TTL_SECONDS),
         path="/",
     )
     return {"status": "authenticated"}
+
+@app.post("/api/logout")
+def logout(response: Response, sentinel_session: str | None = Cookie(default=None)):
+    if sentinel_session:
+        with _RATE_LOCK:
+            _SESSIONS.pop(sentinel_session, None)
+    response.delete_cookie("sentinel_session", path="/")
+    return {"status": "logged_out"}
 
 @app.get("/api/alerts")
 def get_alerts(
@@ -202,11 +241,7 @@ def get_alerts(
     }
 
 @app.post("/api/simulate/{scenario}")
-def simulate_attack(
-    scenario: str,
-    x_sentinel_token: str | None = Header(default=None),
-    sentinel_session: str | None = Cookie(default=None),
-):
+def simulate_attack(scenario: str, x_sentinel_token: str | None = Header(default=None), sentinel_session: str | None = Cookie(default=None)):
     verify_auth(x_sentinel_token, sentinel_session, require_csrf_for_cookie=True)
     if scenario == "port_scan":
         if IP is None:
@@ -215,30 +250,20 @@ def simulate_attack(
         for port in range(4000, 4012):
             detector.analyze_packet(IP(src="198.51.100.77", dst="10.0.0.1") / TCP(dport=port, flags="S"), simulated=True)
         return {"status": "ok", "simulated": "PORT_SCAN"}
-
     if scenario == "dns_tunnel":
         if IP is None:
             raise HTTPException(status_code=503, detail="Scapy unavailable for packet simulation")
         detector.clear_cooldown("DNS_TUNNEL", "198.51.100.88")
         qname = "x9k8m7n6b5v4c3x2z1a9s8d7f6g5h4j3k2l1p0o9i8u7.c2-exfil.example.net"
-        detector.analyze_packet(
-            IP(src="198.51.100.88", dst="8.8.8.8") / UDP(dport=53) / DNS(rd=1, qd=DNSQR(qname=qname)),
-            simulated=True,
-        )
+        detector.analyze_packet(IP(src="198.51.100.88", dst="8.8.8.8") / UDP(dport=53) / DNS(rd=1, qd=DNSQR(qname=qname)), simulated=True)
         return {"status": "ok", "simulated": "DNS_TUNNEL"}
-
     if scenario == "honeypot":
         honeypot.log_alert("fake-ssh", "198.51.100.99", 51422, "SSH-2.0-OpenSSH_Probe", simulated=True)
         return {"status": "ok", "simulated": "HONEYPOT_HIT"}
-
     raise HTTPException(status_code=400, detail="Unknown simulation scenario")
 
 @app.post("/api/allowlist")
-def add_allowlist(
-    item: IpAction,
-    x_sentinel_token: str | None = Header(default=None),
-    sentinel_session: str | None = Cookie(default=None),
-):
+def add_allowlist(item: IpAction, x_sentinel_token: str | None = Header(default=None), sentinel_session: str | None = Cookie(default=None)):
     verify_auth(x_sentinel_token, sentinel_session, require_csrf_for_cookie=True)
     try:
         updated = responder.update_allowlist_atomic({item.ip})
@@ -247,31 +272,18 @@ def add_allowlist(
     return {"status": "ok", "allowlist": sorted(updated)}
 
 @app.post("/api/block")
-def manual_block(
-    item: IpAction,
-    x_sentinel_token: str | None = Header(default=None),
-    sentinel_session: str | None = Cookie(default=None),
-):
+def manual_block(item: IpAction, x_sentinel_token: str | None = Header(default=None), sentinel_session: str | None = Cookie(default=None)):
     verify_auth(x_sentinel_token, sentinel_session, require_csrf_for_cookie=True)
     ttl = item.ttl_seconds if item.ttl_seconds is not None else BLOCK_TTL_SECONDS
     if ttl < 0:
         raise HTTPException(status_code=400, detail="ttl_seconds must be >= 0")
-    res = responder.block_ip(
-        item.ip,
-        dry_run=not ACTIVE_BLOCK_MODE,
-        allowlist=responder.load_allowlist(),
-        ttl_seconds=ttl,
-    )
+    res = responder.block_ip(item.ip, dry_run=not ACTIVE_BLOCK_MODE, allowlist=responder.load_allowlist(), ttl_seconds=ttl)
     if res.action in ("SKIPPED", "UNAVAILABLE"):
         raise HTTPException(status_code=400, detail=res.reason)
     return {"status": "ok", "ip": res.ip, "action": res.action, "reason": res.reason, "expires_in": res.expires_in}
 
 @app.post("/api/unblock")
-def manual_unblock(
-    item: IpAction,
-    x_sentinel_token: str | None = Header(default=None),
-    sentinel_session: str | None = Cookie(default=None),
-):
+def manual_unblock(item: IpAction, x_sentinel_token: str | None = Header(default=None), sentinel_session: str | None = Cookie(default=None)):
     verify_auth(x_sentinel_token, sentinel_session, require_csrf_for_cookie=True)
     res = responder.unblock_ip(item.ip, dry_run=not ACTIVE_BLOCK_MODE)
     if res.action in ("SKIPPED", "UNAVAILABLE"):
@@ -279,22 +291,17 @@ def manual_unblock(
     return {"status": "ok", "ip": res.ip, "action": res.action, "reason": res.reason}
 
 @app.post("/api/alerts/clear")
-def clear_alerts(
-    x_sentinel_token: str | None = Header(default=None),
-    sentinel_session: str | None = Cookie(default=None),
-):
+def clear_alerts(x_sentinel_token: str | None = Header(default=None), sentinel_session: str | None = Cookie(default=None)):
     verify_auth(x_sentinel_token, sentinel_session, require_csrf_for_cookie=True)
     with honeypot._LOG_LOCK:
+        for rotated in LOG_FILE.parent.glob(f"{LOG_FILE.name}.*"):
+            rotated.unlink(missing_ok=True)
         if LOG_FILE.exists():
             LOG_FILE.write_text("", encoding="utf-8")
     return {"status": "cleared"}
 
 @app.get("/api/pcap/{filename}")
-def download_pcap(
-    filename: str,
-    x_sentinel_token: str | None = Header(default=None),
-    sentinel_session: str | None = Cookie(default=None),
-):
+def download_pcap(filename: str, x_sentinel_token: str | None = Header(default=None), sentinel_session: str | None = Cookie(default=None)):
     verify_auth(x_sentinel_token, sentinel_session, require_csrf_for_cookie=False)
     evidence_root = detector.EVIDENCE_DIR.resolve()
     candidate = (evidence_root / filename).resolve()
@@ -310,31 +317,20 @@ def download_pcap(
     return FileResponse(path=candidate, filename=candidate.name, media_type="application/vnd.tcpdump.pcap")
 
 @app.get("/api/report")
-def export_report(
-    x_sentinel_token: str | None = Header(default=None),
-    sentinel_session: str | None = Cookie(default=None),
-):
+def export_report(x_sentinel_token: str | None = Header(default=None), sentinel_session: str | None = Cookie(default=None)):
     verify_auth(x_sentinel_token, sentinel_session, require_csrf_for_cookie=False)
     alerts, corrupted_lines = read_alerts(limit=500)
     prod = [a for a in alerts if not a.get("simulated")]
     sim = [a for a in alerts if a.get("simulated")]
     return JSONResponse(
-        content={
-            "project": "SentinelNet v2.4.0",
-            "production_alert_count": len(prod),
-            "simulated_alert_count": len(sim),
-            "corrupted_lines": corrupted_lines,
-            "incidents": prod,
-            "simulations": sim,
-        },
+        content={"project": "SentinelNet v2.5.0", "production_alert_count": len(prod), "simulated_alert_count": len(sim), "corrupted_lines": corrupted_lines, "incidents": prod, "simulations": sim},
         headers={"Content-Disposition": "attachment; filename=sentinelnet_incident_report.json"},
     )
 
 @app.get("/", response_class=HTMLResponse)
 def index(sentinel_session: str | None = Cookie(default=None)):
-    with _RATE_LOCK:
-        csrf_token = _SESSIONS.get(sentinel_session or "")
-    if not csrf_token:
+    sess = _get_valid_session(sentinel_session)
+    if not sess:
         return HTMLResponse(content=LOGIN_PAGE_HTML, status_code=200)
     html = TEMPLATE_FILE.read_text(encoding="utf-8")
-    return HTMLResponse(content=html.replace("__SESSION_TOKEN__", csrf_token), status_code=200)
+    return HTMLResponse(content=html.replace("__SESSION_TOKEN__", sess["csrf"]), status_code=200)

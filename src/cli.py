@@ -76,7 +76,7 @@ def load_recent_alerts(limit: int = 12) -> list[dict]:
     return list(reversed(alerts))
 
 def is_high_confidence_for_autoblock(alert: dict, now: float | None = None) -> tuple[bool, str]:
-    """Policy gate requiring corroborated or high-confidence evidence before firewall blocking."""
+    """Policy gate requiring corroborated or verified high-confidence evidence before firewall blocking."""
     if alert.get("simulated"):
         return False, "SIMULATED_ONLY"
 
@@ -88,13 +88,16 @@ def is_high_confidence_for_autoblock(alert: dict, now: float | None = None) -> t
         return False, "ARP_INVESTIGATE"
 
     if atype == "INTRUSION_CHAIN":
-        return True, "INTRUSION_CHAIN"
+        stages = [str(s).upper() for s in alert.get("stages", []) if str(s).upper() not in ("ARP_SPOOF", "INTRUSION_CHAIN")]
+        if len(set(stages)) >= 2:
+            return True, "INTRUSION_CHAIN"
+        return False, "ARP_INVESTIGATE"
 
     if atype == "HONEYPOT_HIT":
         payload = str(alert.get("payload", "")).strip()
-        has_active_payload = payload not in ("", "<empty>", "<no payload / timeout>", "<http probe / timeout>", "<telnet probe / timeout>")
+        is_cred_attempt = ("creds=" in payload) or ("user=" in payload and "pass=" in payload)
         hits = _record_corroboration(f"HP:{src_ip}", ts)
-        if has_active_payload or hits >= REQUIRED_HONEYPOT_CORROBORATIONS:
+        if is_cred_attempt or hits >= REQUIRED_HONEYPOT_CORROBORATIONS:
             return True, "CORROBORATED_HONEYPOT"
         return False, "CONFIDENCE_HOLD"
 
@@ -103,7 +106,8 @@ def is_high_confidence_for_autoblock(alert: dict, now: float | None = None) -> t
 
     if atype == "PORT_SCAN":
         hits = _record_corroboration(f"SCAN:{src_ip}", ts)
-        if hits >= REQUIRED_SCAN_CORROBORATIONS or (alert.get("known_bad") is True and hits >= 1):
+        verified_intel = alert.get("known_bad") is True and alert.get("intel_verified") is True
+        if hits >= REQUIRED_SCAN_CORROBORATIONS or (verified_intel and hits >= 1):
             return True, "CORROBORATED_SCAN"
         return False, "CONFIDENCE_HOLD"
 

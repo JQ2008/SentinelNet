@@ -3,19 +3,22 @@ import time
 from collections import OrderedDict
 from datetime import datetime, timezone
 
-CORRELATION_WINDOW = 300.0  # 5 minutes
+CORRELATION_WINDOW = 300.0
 CORRELATION_COOLDOWN = 60.0
 MAX_TRACKED_HOSTS = 2000
+NON_CORRELATABLE_TACTICS = {"INTRUSION_CHAIN", "ARP_SPOOF"}
 
 _LOCK = threading.Lock()
-# Maps src_ip -> {tactic: {"ts": float, "context": str}}
 _HOST_TACTICS: OrderedDict[str, dict[str, dict]] = OrderedDict()
 _CHAIN_COOLDOWN: OrderedDict[str, float] = OrderedDict()
+_LAST_PRUNE: float = 0.0
 
 def reset_correlator() -> None:
+    global _LAST_PRUNE
     with _LOCK:
         _HOST_TACTICS.clear()
         _CHAIN_COOLDOWN.clear()
+        _LAST_PRUNE = 0.0
 
 def prune_stale_entries(now: float | None = None) -> int:
     ts = time.monotonic() if now is None else now
@@ -31,7 +34,6 @@ def prune_stale_entries(now: float | None = None) -> int:
                 empty_hosts.append(host)
         for host in empty_hosts:
             del _HOST_TACTICS[host]
-
         expired_cd = [h for h, last in _CHAIN_COOLDOWN.items() if (ts - last) > CORRELATION_COOLDOWN]
         for h in expired_cd:
             del _CHAIN_COOLDOWN[h]
@@ -43,24 +45,20 @@ def record_tactic(
     now: float | None = None,
     context: str = "",
 ) -> dict | None:
-    """Records a detected tactic for src_ip and emits a CRITICAL INTRUSION_CHAIN alert
-    when 2+ distinct tactics occur within CORRELATION_WINDOW."""
+    """Correlates multi-stage tactics per IP while strictly excluding ARP_SPOOF so gateway IPs cannot be chain-blocked."""
+    global _LAST_PRUNE
     clean_ip = str(src_ip or "").strip()
     clean_tactic = str(tactic or "").strip().upper()
     clean_ctx = str(context or "general").strip()[:48]
-    if not clean_ip or not clean_tactic or clean_tactic == "INTRUSION_CHAIN":
+    if not clean_ip or not clean_tactic or clean_tactic in NON_CORRELATABLE_TACTICS:
         return None
 
     ts = time.monotonic() if now is None else now
-    with _LOCK:
-        if len(_HOST_TACTICS) > (MAX_TRACKED_HOSTS // 2):
-            for host in list(_HOST_TACTICS.keys())[:100]:
-                t_map = _HOST_TACTICS.get(host, {})
-                for t in [k for k, m in t_map.items() if (ts - m["ts"]) > CORRELATION_WINDOW]:
-                    del t_map[t]
-                if not t_map:
-                    _HOST_TACTICS.pop(host, None)
+    if (ts - _LAST_PRUNE) > 60.0:
+        prune_stale_entries(ts)
+        _LAST_PRUNE = ts
 
+    with _LOCK:
         tactics = _HOST_TACTICS.get(clean_ip)
         if tactics is None:
             while len(_HOST_TACTICS) >= MAX_TRACKED_HOSTS:
