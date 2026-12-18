@@ -1,3 +1,5 @@
+from src import enrichment
+from src import correlator
 import json
 import logging
 import math
@@ -128,11 +130,16 @@ def save_pcap_evidence(alert_type: str, src_ip: str) -> str | None:
 
 
 def write_alert(alert: dict) -> None:
+    enrichment.enrich_alert(alert)
     pcap_file = save_pcap_evidence(alert["type"], alert["source_ip"])
     if pcap_file:
         alert["pcap_evidence"] = pcap_file
     logger = _get_alert_logger()
     logger.info(json.dumps(alert))
+    chain = correlator.record_tactic(alert.get("source_ip", ""), alert.get("type", ""))
+    if chain:
+        print(f"\033[95m[CRITICAL][INTRUSION_CHAIN]\033[0m {chain['source_ip']}: {chain['summary']}")
+        logger.info(json.dumps(chain))
 
 
 def log_scan_alert(src_ip: str, ports_hit: list[int]) -> None:
