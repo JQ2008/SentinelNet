@@ -2,7 +2,7 @@
 
 All notable security, reliability, and feature updates to **SentinelNet** are documented in this file.
 
-## - 2026-12-18
+## [v2.5.0] - 2026-12-18
 ### Second-Pass Audit Hardening: Correlation Guardrails, Concurrency & Dynamic Threat-Intel Expiry
 - **Prevented ARP-to-Intrusion-Chain Auto-Block Bypass (`src/correlator.py`, `src/cli.py`):** Excluded `ARP_SPOOF` from multi-stage intrusion correlation and verified non-ARP stages before allowing `INTRUSION_CHAIN` auto-blocking.
 - **Reference-Counted Per-IP Locks & Exact Rate-Limit Rollback (`src/responder.py`):** Replaced LRU lock eviction with reference-counted per-IP locks, added exact-timestamp reservation rollback on subprocess failure (`PermissionError` / `OSError`), rolled back OS rules if state-file persistence fails, verified active UFW status, protected CGNAT (`100.64.0.0/10`), and added Windows + IPv6 default gateway discovery.
@@ -10,7 +10,7 @@ All notable security, reliability, and feature updates to **SentinelNet** are do
 - **ARP TTL, Ethernet MAC Cross-Check & Manifest Pruning (`src/detector.py`):** Cross-checked Ethernet vs ARP sender MACs, expired unpinned `OBSERVED` ARP entries after 30 minutes while protecting `TRUSTED` entries, matched TCP SYN bitmasks, and pruned rotated entries from `manifest.jsonl`.
 - **Slow-HTTP Total Deadline & Web Session Management (`src/honeypot.py`, `src/web.py`):** Enforced an overall 5.0s deadline across HTTP header/body reads, defaulted Telnet username redaction (`REDACT_USERNAMES = True`), added session TTL expiration, max session caps, `POST /api/logout`, HTTPS-aware `Secure` cookies, and rotated log reading/clearing.
 
-## - 2026-12-17
+## [v2.4.0] - 2026-12-17
 ### Security, Reliability & Forensic Hardening
 - **Firewall Rule Ownership, IPv6 & Atomic Reservations (`src/responder.py`):** Tagged all rules with `SentinelNet:<rule_id>`, added `ip6tables` support, enforced atomic global capacity reservations (`250` active / `30/min`) under per-IP locks, preserved state in dry-run mode, and added atomic crash-safe state persistence (`logs/firewall_state.json`) with malformed-JSON recovery.
 - **Private LAN/Gateway Protection & Confidence Gating (`src/responder.py`, `src/cli.py`):** Protected default gateways and RFC1918 private networks by default (`--allow-private-block` opt-in), required active payload or repeated hits before auto-blocking `HONEYPOT_HIT` events, added rotation-aware alert log tailing (`st_ino` tracking), and removed duplicate `main()` definitions.
@@ -18,18 +18,18 @@ All notable security, reliability, and feature updates to **SentinelNet** are do
 - **Recursive Credential Redaction & Coordinated Shutdown (`src/honeypot.py`):** Added URL query-parameter, recursive JSON, and multipart redaction, bounded 8 KB HTTP body parsing, and socket-closing `stop_all_honeypots()`.
 - **ARP Pinning, SHA-256 PCAP Manifests & Multi-OS CI (`src/detector.py`, `src/enrichment.py`, `src/correlator.py`, `.github/workflows/ci.yml`):** Pinned ARP baselines against spoofing, added SHA-256 chain-of-custody manifests (`manifest.jsonl`) with `0o600` PCAP permissions, added `.sha256` feed verification + schema validation, and expanded CI to Ubuntu + Windows.
 
-## - 2026-12-17
+## [v2.3.0] - 2026-12-17
 ### Firewall Reliability, Confidence Gating & Header-Only Auth
 - Added persisted firewall state (`logs/firewall_state.json`) with startup reconciliation, unified firewall backend resolution, confidence-based auto-blocking for spoofable UDP/SYN alerts, per-IP locking, header-only API authentication, and negative TTL validation.
 
-## - 2026-12-17
+## [v2.2.0] - 2026-12-17
 ### Adaptive Defense, Correlation & Threat Intelligence
 - Added configurable firewall expiration TTLs (`--block-ttl 900`), one-click Web SOC Block/Unblock controls, sliding-window `INTRUSION_CHAIN` correlation, and offline CIDR threat-intelligence enrichment.
 
-## - 2026-12-17
+## [v2.1.0] - 2026-12-17
 ### Security & Reliability Hardening
 - Enforced `X-Sentinel-Token` authentication across all read/export endpoints, removed all `innerHTML` usage in `src/dashboard.html`, excluded `ARP_SPOOF` from auto-blocking, added active block rate caps, and stripped ANSI/control characters from logs.
 
-## - 2026-12-17
+## [v2.0.0] - 2026-12-17
 ### Initial Security & Architecture Release
 - Event-driven firewall watcher, per-session block deduplication, shared IP allowlisting, default credential redaction (`[REDACTED]`), per-label Shannon entropy DNS tunneling detection, source-filtered `.pcap` evidence captures, and localhost-bound SSH/HTTP/Telnet protocol emulators.
