@@ -5,7 +5,7 @@ import secrets
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
-from fastapi import FastAPI, Header, HTTPException, Query
+from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel
 
@@ -23,18 +23,15 @@ ACTIVE_BLOCK_MODE = False
 BLOCK_TTL_SECONDS = responder.DEFAULT_BLOCK_TTL
 app = FastAPI(title="SentinelNet Interactive Web SOC")
 
-
 class IpAction(BaseModel):
     ip: str
     ttl_seconds: int | None = None
 
-
-def verify_token(x_sentinel_token: str | None = None, query_token: str | None = None) -> None:
-    provided = (x_sentinel_token or query_token or "").encode("utf-8")
+def verify_token(x_sentinel_token: str | None = None) -> None:
+    provided = (x_sentinel_token or "").encode("utf-8")
     expected = SESSION_TOKEN.encode("utf-8")
     if not provided or not hmac.compare_digest(provided, expected):
-        raise HTTPException(status_code=403, detail="Invalid or missing session token")
-
+        raise HTTPException(status_code=403, detail="Invalid or missing X-Sentinel-Token header")
 
 def read_alerts(limit: int = 200) -> list[dict]:
     if not LOG_FILE.exists():
@@ -46,7 +43,6 @@ def read_alerts(limit: int = 200) -> list[dict]:
         except json.JSONDecodeError:
             continue
     return list(reversed(alerts[-limit:]))
-
 
 def list_pcaps() -> list[dict]:
     if not detector.EVIDENCE_DIR.exists():
@@ -61,15 +57,13 @@ def list_pcaps() -> list[dict]:
         for p in files[:50]
     ]
 
-
 @app.get("/api/alerts")
 def get_alerts(
     threat_type: str = "ALL",
     q: str = "",
     x_sentinel_token: str | None = Header(default=None),
-    token: str | None = Query(default=None),
 ):
-    verify_token(x_sentinel_token, token)
+    verify_token(x_sentinel_token)
     alerts = read_alerts(limit=200)
     by_type = Counter(a.get("type", "UNKNOWN") for a in alerts)
     by_ip = Counter(a.get("source_ip", "unknown") for a in alerts)
@@ -93,7 +87,6 @@ def get_alerts(
         "pcaps": list_pcaps(),
         "alerts": filtered[:40],
     }
-
 
 @app.post("/api/simulate/{scenario}")
 def simulate_attack(scenario: str, x_sentinel_token: str | None = Header(default=None)):
@@ -121,7 +114,6 @@ def simulate_attack(scenario: str, x_sentinel_token: str | None = Header(default
 
     raise HTTPException(status_code=400, detail="Unknown simulation scenario")
 
-
 @app.post("/api/allowlist")
 def add_allowlist(item: IpAction, x_sentinel_token: str | None = Header(default=None)):
     verify_token(x_sentinel_token)
@@ -134,7 +126,6 @@ def add_allowlist(item: IpAction, x_sentinel_token: str | None = Header(default=
     responder.save_allowlist(current)
     return {"status": "ok", "allowlist": sorted(current)}
 
-
 @app.post("/api/block")
 def manual_block(item: IpAction, x_sentinel_token: str | None = Header(default=None)):
     verify_token(x_sentinel_token)
@@ -143,16 +134,17 @@ def manual_block(item: IpAction, x_sentinel_token: str | None = Header(default=N
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid IPv4 or IPv6 address")
     ttl = item.ttl_seconds if item.ttl_seconds is not None else BLOCK_TTL_SECONDS
+    if ttl < 0:
+        raise HTTPException(status_code=400, detail="ttl_seconds must be >= 0")
     res = responder.block_ip(
         normalized,
         dry_run=not ACTIVE_BLOCK_MODE,
         allowlist=responder.load_allowlist(),
         ttl_seconds=ttl,
     )
-    if res.action == "SKIPPED":
+    if res.action in ("SKIPPED", "UNAVAILABLE"):
         raise HTTPException(status_code=400, detail=res.reason)
     return {"status": "ok", "ip": res.ip, "action": res.action, "reason": res.reason, "expires_in": res.expires_in}
-
 
 @app.post("/api/unblock")
 def manual_unblock(item: IpAction, x_sentinel_token: str | None = Header(default=None)):
@@ -162,8 +154,9 @@ def manual_unblock(item: IpAction, x_sentinel_token: str | None = Header(default
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid IPv4 or IPv6 address")
     res = responder.unblock_ip(normalized, dry_run=not ACTIVE_BLOCK_MODE)
+    if res.action == "UNAVAILABLE":
+        raise HTTPException(status_code=400, detail=res.reason)
     return {"status": "ok", "ip": res.ip, "action": res.action, "reason": res.reason}
-
 
 @app.post("/api/alerts/clear")
 def clear_alerts(x_sentinel_token: str | None = Header(default=None)):
@@ -172,14 +165,9 @@ def clear_alerts(x_sentinel_token: str | None = Header(default=None)):
         LOG_FILE.write_text("", encoding="utf-8")
     return {"status": "cleared"}
 
-
 @app.get("/api/pcap/{filename}")
-def download_pcap(
-    filename: str,
-    x_sentinel_token: str | None = Header(default=None),
-    token: str | None = Query(default=None),
-):
-    verify_token(x_sentinel_token, token)
+def download_pcap(filename: str, x_sentinel_token: str | None = Header(default=None)):
+    verify_token(x_sentinel_token)
     evidence_root = detector.EVIDENCE_DIR.resolve()
     candidate = (evidence_root / filename).resolve()
     if candidate.parent != evidence_root or candidate.suffix.lower() != ".pcap":
@@ -188,19 +176,14 @@ def download_pcap(
         raise HTTPException(status_code=404, detail="PCAP file not found")
     return FileResponse(path=candidate, filename=candidate.name, media_type="application/vnd.tcpdump.pcap")
 
-
 @app.get("/api/report")
-def export_report(
-    x_sentinel_token: str | None = Header(default=None),
-    token: str | None = Query(default=None),
-):
-    verify_token(x_sentinel_token, token)
+def export_report(x_sentinel_token: str | None = Header(default=None)):
+    verify_token(x_sentinel_token)
     alerts = read_alerts(limit=500)
     return JSONResponse(
-        content={"project": "SentinelNet v2.2.0", "alert_count": len(alerts), "incidents": alerts},
+        content={"project": "SentinelNet v2.3.0", "alert_count": len(alerts), "incidents": alerts},
         headers={"Content-Disposition": "attachment; filename=sentinelnet_incident_report.json"},
     )
-
 
 @app.get("/", response_class=HTMLResponse)
 def index():
