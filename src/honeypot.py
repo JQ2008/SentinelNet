@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import re
 import socket
 import threading
 from datetime import datetime, timezone
@@ -13,6 +14,8 @@ SSH_PORT = 2222
 HTTP_PORT = 8080
 TELNET_PORT = 2323
 LOG_RAW_CREDS = False
+
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 SSH_BANNER = b"SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.6\r\n"
 HTTP_LOGIN_PAGE = (
@@ -42,6 +45,11 @@ MAX_LOG_BYTES = 5 * 1024 * 1024
 CONN_SEMAPHORE = threading.Semaphore(25)
 
 
+def sanitize_payload(text: object, max_len: int = 256) -> str:
+    cleaned = _CTRL_CHARS_RE.sub("", str(text or ""))
+    return cleaned[:max_len]
+
+
 def _get_alert_logger() -> logging.Logger:
     LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
     logger = logging.getLogger("sentinelnet.alerts")
@@ -68,7 +76,7 @@ def _get_alert_logger() -> logging.Logger:
 def sanitize_http_body(body: str, log_raw: bool = LOG_RAW_CREDS) -> str:
     """Redacts sensitive form fields (passwords, tokens, secrets) unless raw logging is enabled."""
     if log_raw:
-        return unquote_plus(body.strip())
+        return sanitize_payload(unquote_plus(body.strip()))
     pairs = parse_qsl(body.strip(), keep_blank_values=True)
     if not pairs:
         return "[REDACTED_BODY]" if body.strip() else ""
@@ -78,20 +86,23 @@ def sanitize_http_body(body: str, log_raw: bool = LOG_RAW_CREDS) -> str:
             redacted.append((k, "[REDACTED]"))
         else:
             redacted.append((k, v))
-    return unquote_plus(urlencode(redacted))
+    return sanitize_payload(unquote_plus(urlencode(redacted)))
 
 
 def log_alert(service: str, client_ip: str, client_port: int, payload: str) -> None:
+    clean_service = sanitize_payload(service, max_len=32)
+    clean_ip = sanitize_payload(client_ip, max_len=45)
+    clean_payload = sanitize_payload(payload, max_len=256)
     alert = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "type": "HONEYPOT_HIT",
         "severity": "MEDIUM",
-        "service": service,
-        "source_ip": client_ip,
-        "source_port": client_port,
-        "payload": payload,
+        "service": clean_service,
+        "source_ip": clean_ip,
+        "source_port": int(client_port),
+        "payload": clean_payload,
     }
-    print(f"\033[91m[ALERT][{service}]\033[0m Hit from {client_ip}:{client_port} | Data: {payload!r}")
+    print(f"\033[91m[ALERT][{clean_service}]\033[0m Hit from {clean_ip}:{client_port} | Data: {clean_payload!r}")
     _get_alert_logger().info(json.dumps(alert))
 
 
@@ -101,7 +112,7 @@ def handle_ssh_client(conn: socket.socket, addr: tuple[str, int]) -> None:
     try:
         conn.sendall(SSH_BANNER)
         raw_data = conn.recv(1024)
-        payload = raw_data.decode("utf-8", errors="replace").strip() or "<empty>"
+        payload = sanitize_payload(raw_data.decode("utf-8", errors="replace").strip()) or "<empty>"
     except (socket.timeout, ConnectionResetError, BrokenPipeError):
         payload = "<no payload / timeout>"
     finally:
@@ -114,9 +125,9 @@ def handle_telnet_client(conn: socket.socket, addr: tuple[str, int], log_raw: bo
     conn.settimeout(5.0)
     try:
         conn.sendall(b"Ubuntu 22.04.3 LTS\r\nlogin: ")
-        user = conn.recv(256).decode("utf-8", errors="replace").strip()
+        user = sanitize_payload(conn.recv(256).decode("utf-8", errors="replace").strip(), max_len=64)
         conn.sendall(b"Password: ")
-        pw = conn.recv(256).decode("utf-8", errors="replace").strip()
+        pw = sanitize_payload(conn.recv(256).decode("utf-8", errors="replace").strip(), max_len=64)
         logged_pw = pw if log_raw else "[REDACTED]"
         payload = f"user={user!r}, pass={logged_pw!r}"
     except (socket.timeout, ConnectionResetError, BrokenPipeError):
@@ -132,7 +143,7 @@ def handle_http_client(conn: socket.socket, addr: tuple[str, int], log_raw: bool
     try:
         raw_req = conn.recv(4096).decode("utf-8", errors="replace")
         lines = raw_req.splitlines()
-        request_line = lines[0] if lines else "<empty request>"
+        request_line = sanitize_payload(lines[0], max_len=160) if lines else "<empty request>"
         if request_line.startswith("POST "):
             body = raw_req.split("\r\n\r\n", 1)[1] if "\r\n\r\n" in raw_req else ""
             safe_body = sanitize_http_body(body, log_raw=log_raw)

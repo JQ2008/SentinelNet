@@ -4,9 +4,16 @@ import threading
 import time
 from pathlib import Path
 from fastapi.testclient import TestClient
-from scapy.all import IP, TCP, UDP, ARP, DNS, DNSQR
+import pytest
+try:
+    from scapy.all import IP, TCP, UDP, ARP, DNS, DNSQR
+    HAS_SCAPY = True
+except ImportError:
+    IP = TCP = UDP = ARP = DNS = DNSQR = None
+    HAS_SCAPY = False
 from src import detector, honeypot, responder, web
 
+@pytest.mark.scapy
 def test_port_scan_detection(tmp_path, monkeypatch):
     log_file = tmp_path / "alerts.jsonl"
     monkeypatch.setattr(detector, "LOG_FILE", log_file)
@@ -22,6 +29,7 @@ def test_port_scan_detection(tmp_path, monkeypatch):
     assert alerts[0]["type"] == "PORT_SCAN"
     assert alerts[0]["source_ip"] == "192.168.1.99"
 
+@pytest.mark.scapy
 def test_arp_spoof_detection(tmp_path, monkeypatch):
     log_file = tmp_path / "alerts.jsonl"
     monkeypatch.setattr(detector, "LOG_FILE", log_file)
@@ -61,6 +69,7 @@ def test_responder_protects_loopback_and_allowlist():
     assert responder.block_ip("192.168.1.1", dry_run=False, allowlist={"192.168.1.1"}).action == "SKIPPED"
     assert responder.block_ip("203.0.113.42", dry_run=True).action == "DRY_RUN_BLOCK"
 
+@pytest.mark.scapy
 def test_dns_tunneling_and_pcap_evidence(tmp_path, monkeypatch):
     log_file = tmp_path / "alerts.jsonl"
     evidence_dir = tmp_path / "evidence"
@@ -103,6 +112,7 @@ def test_http_admin_honeypot_captures_post_credentials(tmp_path, monkeypatch):
     assert alerts[0]["service"] == "fake-http-admin"
     assert "SuperSecret99" not in alerts[0]["payload"] and "[REDACTED]" in alerts[0]["payload"]
 
+@pytest.mark.scapy
 def test_interactive_web_soc_simulation_and_filtering(tmp_path, monkeypatch):
     log_file = tmp_path / "alerts.jsonl"
     evidence_dir = tmp_path / "evidence"
@@ -123,6 +133,7 @@ def test_web_soc_rejects_unauthorized_simulation_without_token():
     resp = client.post("/api/simulate/port_scan")
     assert resp.status_code == 403
 
+@pytest.mark.scapy
 def test_pcap_rotation_caps_disk_usage(tmp_path, monkeypatch):
     evidence_dir = tmp_path / "evidence"
     monkeypatch.setattr(detector, "EVIDENCE_DIR", evidence_dir)
@@ -144,10 +155,11 @@ def test_web_soc_rejects_invalid_allowlist_ip():
     )
     assert resp.status_code == 400
 
-def test_dashboard_html_escapes_untrusted_payloads():
+def test_dashboard_html_uses_zero_innerhtml_and_safe_dom():
     html = Path("src/dashboard.html").read_text(encoding="utf-8")
-    assert "function esc(s)" in html
-    assert "esc(detail)" in html
+    assert "innerHTML" not in html
+    assert "textContent" in html
+    assert "X-Sentinel-Token" in html
 
 def test_cross_platform_firewall_command_generation():
     assert responder.build_firewall_command("203.0.113.5", "Linux") == ["ufw", "deny", "from", "203.0.113.5"]
@@ -186,3 +198,82 @@ def test_alert_state_tracking_is_bounded(monkeypatch):
     for i in range(10):
         assert detector.should_alert("PORT_SCAN", f"198.51.100.{i}", now=float(i + 1)) is True
     assert len(detector.last_alerted) == 5
+
+
+def test_dashboard_initial_load_and_authenticated_exports(tmp_path, monkeypatch):
+    import re
+    log_file = tmp_path / "alerts.jsonl"
+    evidence_dir = tmp_path / "evidence"
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+    sample_pcap = evidence_dir / "sample_test.pcap"
+    sample_pcap.write_bytes(b"\xd4\xc3\xb2\xa1" + b"\x00" * 20)
+    log_file.write_text('{"type": "HONEYPOT_HIT", "source_ip": "198.51.100.10"}\n', encoding="utf-8")
+
+    monkeypatch.setattr(web, "LOG_FILE", log_file)
+    monkeypatch.setattr(detector, "EVIDENCE_DIR", evidence_dir)
+
+    client = TestClient(web.app)
+    index_resp = client.get("/")
+    assert index_resp.status_code == 200
+    match = re.search(r'<meta name="sentinel-token" content="([^"]+)"', index_resp.text)
+    assert match is not None
+    extracted_token = match.group(1)
+
+    headers = {"X-Sentinel-Token": extracted_token}
+    alerts_resp = client.get("/api/alerts", headers=headers)
+    assert alerts_resp.status_code == 200
+    assert alerts_resp.json()["total"] == 1
+
+    report_resp = client.get("/api/report", headers=headers)
+    assert report_resp.status_code == 200
+    assert report_resp.json()["alert_count"] == 1
+
+    pcap_resp = client.get("/api/pcap/sample_test.pcap", headers=headers)
+    assert pcap_resp.status_code == 200
+
+
+def test_arp_spoof_never_triggers_firewall_block(monkeypatch):
+    from src import cli
+    cli._RESPONSE_STATUS.clear()
+    blocked_calls = []
+    monkeypatch.setattr(responder, "block_ip", lambda ip, **kw: blocked_calls.append(ip))
+
+    arp_alert = {
+        "type": "ARP_SPOOF",
+        "source_ip": "192.168.1.1",
+        "claimed_ip": "192.168.1.1",
+        "original_mac": "aa:bb:cc:11:22:33",
+        "spoofed_mac": "de:ad:be:ef:00:01",
+        "auto_block": False,
+    }
+    action = cli.evaluate_alert_response(arp_alert, dry_run=False)
+    assert action == "ARP_INVESTIGATE"
+    assert blocked_calls == []
+
+
+def test_cli_firewall_status_label_is_platform_aware(monkeypatch):
+    from src import cli
+    assert responder.get_firewall_backend("Windows") == "Windows Firewall (netsh)"
+    panel = cli.build_dashboard("auto", 2222, dry_run=False, honeypot_host="127.0.0.1", backend_name="Windows Firewall (netsh)")
+    assert "Windows Firewall (netsh)" in str(panel.subtitle)
+    assert "UFW" not in str(panel.subtitle)
+
+
+def test_responder_enforces_active_block_cap(tmp_path, monkeypatch):
+    monkeypatch.setattr(responder, "ALLOWLIST_FILE", tmp_path / "allowlist.json")
+    responder.reset_blocked_cache()
+    monkeypatch.setattr(responder.subprocess, "run", lambda cmd, **kw: None)
+
+    assert responder.block_ip("203.0.113.10", dry_run=False, max_active_blocks=2).action == "BLOCKED"
+    assert responder.block_ip("203.0.113.11", dry_run=False, max_active_blocks=2).action == "BLOCKED"
+    capped = responder.block_ip("203.0.113.12", dry_run=False, max_active_blocks=2)
+    assert capped.action == "RATE_LIMITED"
+
+
+def test_ansi_control_chars_stripped_from_logs(tmp_path, monkeypatch):
+    log_file = tmp_path / "alerts.jsonl"
+    monkeypatch.setattr(honeypot, "LOG_FILE", log_file)
+    honeypot.log_alert("fake-ssh", "198.51.100.50", 4444, "evil\x1b[31m\r\ninjected")
+    logged = log_file.read_text(encoding="utf-8")
+    assert "\x1b" not in logged
+    assert "evil[31minjected" in logged

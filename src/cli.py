@@ -1,11 +1,14 @@
 import argparse
 import json
 import platform
+import re
+import signal
 import threading
 import time
 from pathlib import Path
 from rich.console import Console
 from rich.live import Live
+from rich.markup import escape as rich_escape
 from rich.panel import Panel
 from rich.table import Table
 from src import detector, honeypot, responder
@@ -13,6 +16,14 @@ from src import detector, honeypot, responder
 console = Console()
 LOG_FILE = Path("logs/alerts.jsonl")
 _RESPONSE_STATUS: dict[str, str] = {}
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def sanitize_display(value: object, max_len: int = 80) -> str:
+    cleaned = _CTRL_CHARS_RE.sub("", str(value or ""))
+    if len(cleaned) > max_len:
+        cleaned = cleaned[:max_len] + "..."
+    return rich_escape(cleaned)
 
 
 def load_recent_alerts(limit: int = 12) -> list[dict]:
@@ -26,6 +37,23 @@ def load_recent_alerts(limit: int = 12) -> list[dict]:
         except json.JSONDecodeError:
             continue
     return list(reversed(alerts))
+
+
+def evaluate_alert_response(alert: dict, dry_run: bool) -> str | None:
+    atype = str(alert.get("type", "")).strip().upper()
+    src_ip = str(alert.get("source_ip", "")).strip()
+    if not src_ip:
+        return None
+
+    # Never auto-block ARP_SPOOF source_ip: the claimed IP may be the local gateway/victim
+    if atype == "ARP_SPOOF" or alert.get("auto_block") is False:
+        _RESPONSE_STATUS[src_ip] = "ARP_INVESTIGATE"
+        return "ARP_INVESTIGATE"
+
+    shared_allowlist = responder.load_allowlist()
+    res = responder.block_ip(src_ip, dry_run=dry_run, allowlist=shared_allowlist)
+    _RESPONSE_STATUS[src_ip] = res.action
+    return res.action
 
 
 def process_new_alerts(dry_run: bool, stop_event: threading.Event) -> None:
@@ -45,18 +73,22 @@ def process_new_alerts(dry_run: bool, stop_event: threading.Event) -> None:
                 alert = json.loads(line)
             except json.JSONDecodeError:
                 continue
-
-            src_ip = str(alert.get("source_ip", "")).strip()
-            if not src_ip:
-                continue
-
-            shared_allowlist = responder.load_allowlist()
-            res = responder.block_ip(src_ip, dry_run=dry_run, allowlist=shared_allowlist)
-            _RESPONSE_STATUS[src_ip] = res.action
+            evaluate_alert_response(alert, dry_run=dry_run)
 
 
-def build_dashboard(iface: str, port: int, dry_run: bool, honeypot_host: str) -> Panel:
-    mode_label = "[yellow]DRY-RUN (Safe Mode)[/yellow]" if dry_run else "[red]ACTIVE BLOCKING (UFW)[/red]"
+def build_dashboard(
+    iface: str,
+    port: int,
+    dry_run: bool,
+    honeypot_host: str,
+    backend_name: str | None = None,
+) -> Panel:
+    backend = backend_name or responder.get_firewall_backend()
+    mode_label = (
+        "[yellow]DRY-RUN (Safe Mode)[/yellow]"
+        if dry_run
+        else f"[red]ACTIVE BLOCKING ({rich_escape(backend)})[/red]"
+    )
     table = Table(expand=True, border_style="cyan")
     table.add_column("Timestamp (UTC)", style="dim", width=20)
     table.add_column("Type", style="bold red", width=15)
@@ -66,27 +98,35 @@ def build_dashboard(iface: str, port: int, dry_run: bool, honeypot_host: str) ->
 
     shared_allowlist = responder.load_allowlist()
     for alert in load_recent_alerts():
-        ts = alert.get("timestamp", "")[:19].replace("T", " ")
-        atype = alert.get("type", "UNKNOWN")
-        src_ip = alert.get("source_ip", "?")
+        ts = sanitize_display(alert.get("timestamp", "")[:19].replace("T", " "), max_len=24)
+        atype = sanitize_display(alert.get("type", "UNKNOWN"), max_len=24)
+        raw_ip = str(alert.get("source_ip", "?"))
+        src_ip = sanitize_display(raw_ip, max_len=45)
 
-        if atype == "HONEYPOT_HIT":
-            details = f"[{alert.get('service', 'decoy')}] Payload: {alert.get('payload', '')!r}"
-        elif atype == "PORT_SCAN":
-            details = f"Probed {alert.get('unique_ports_count')} ports: {alert.get('sample_ports', [])[:5]}"
-        elif atype == "ARP_SPOOF":
-            details = f"MAC changed: {alert.get('original_mac')} -> {alert.get('spoofed_mac')}"
-        elif atype == "DNS_TUNNEL":
-            details = f"Entropy {alert.get('entropy')} bits | {alert.get('query', '')[:34]}..."
+        raw_type = alert.get("type", "UNKNOWN")
+        if raw_type == "HONEYPOT_HIT":
+            svc = sanitize_display(alert.get("service", "decoy"), max_len=20)
+            pay = sanitize_display(alert.get("payload", ""), max_len=60)
+            details = f"[{svc}] Payload: {pay}"
+        elif raw_type == "PORT_SCAN":
+            ports = sanitize_display(alert.get("sample_ports", [])[:5], max_len=45)
+            details = f"Probed {alert.get('unique_ports_count')} ports: {ports}"
+        elif raw_type == "ARP_SPOOF":
+            orig = sanitize_display(alert.get("original_mac", "?"), max_len=24)
+            spoof = sanitize_display(alert.get("spoofed_mac", "?"), max_len=24)
+            details = f"MAC changed: {orig} -> {spoof}"
+        elif raw_type == "DNS_TUNNEL":
+            q = sanitize_display(alert.get("query", ""), max_len=34)
+            details = f"Entropy {alert.get('entropy')} bits | {q}"
         else:
-            details = str(alert)
+            details = sanitize_display(alert, max_len=70)
 
         if alert.get("pcap_evidence"):
             details += " [cyan](PCAP saved)[/cyan]"
 
-        if src_ip in _RESPONSE_STATUS:
-            status = _RESPONSE_STATUS[src_ip]
-        elif src_ip in shared_allowlist:
+        if raw_ip in _RESPONSE_STATUS:
+            status = _RESPONSE_STATUS[raw_ip]
+        elif raw_ip in shared_allowlist:
             status = "ALLOWLISTED"
         else:
             status = "HISTORICAL"
@@ -94,8 +134,8 @@ def build_dashboard(iface: str, port: int, dry_run: bool, honeypot_host: str) ->
         table.add_row(ts, atype, src_ip, details, status)
 
     header = (
-        f"Interface: [bold cyan]{iface or 'auto'}[/bold cyan] | "
-        f"Decoys ({honeypot_host}): [bold cyan]SSH:{port} HTTP:8080 Telnet:2323[/bold cyan] | "
+        f"Interface: [bold cyan]{rich_escape(iface or 'auto')}[/bold cyan] | "
+        f"Decoys ({rich_escape(honeypot_host)}): [bold cyan]SSH:{port} HTTP:8080 Telnet:2323[/bold cyan] | "
         f"Defense: {mode_label}"
     )
     return Panel(table, title="[bold green]SentinelNet v2.0 — IDS, Deception & Forensics[/bold green]", subtitle=header)
@@ -108,7 +148,8 @@ def main() -> None:
     parser.add_argument("--honeypot-host", default="127.0.0.1", help="Bind address for honeypots (default: 127.0.0.1)")
     parser.add_argument("--expose-lan", action="store_true", help="Bind honeypots to 0.0.0.0 across all interfaces (use only on trusted lab networks)")
     parser.add_argument("--honeypot-port", type=int, default=2222, help="Decoy SSH port (default: 2222)")
-    parser.add_argument("--active-block", action="store_true", help="Enable live UFW firewall blocking (off by default)")
+    parser.add_argument("--active-block", action="store_true", help="Enable live OS firewall blocking (off by default)")
+    parser.add_argument("--cleanup-on-exit", action="store_true", help="Remove session firewall rules when exiting")
     parser.add_argument("--web", action="store_true", help="Start local FastAPI Web SOC UI on port 8000")
     args = parser.parse_args()
 
@@ -118,13 +159,18 @@ def main() -> None:
         console.print("[bold yellow][!] WARNING: Honeypots bound to 0.0.0.0 (all interfaces). Ensure network isolation.[/bold yellow]")
 
     stop_event = threading.Event()
+    signal.signal(signal.SIGINT, lambda *_: stop_event.set())
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, lambda *_: stop_event.set())
+
     threading.Thread(target=process_new_alerts, args=(dry_run, stop_event), daemon=True).start()
     honeypot.start_all_honeypots(host=bind_host, ssh_port=args.honeypot_port)
     threading.Thread(target=detector.start_sniffer, args=(args.iface,), daemon=True).start()
 
     if args.web:
         import uvicorn
-        from src.web import app as web_app
+        from src.web import SESSION_TOKEN, app as web_app
+        console.print(f"[bold cyan][*] Web SOC listening on http://127.0.0.1:8000 (Token: {SESSION_TOKEN})[/bold cyan]")
         threading.Thread(
             target=uvicorn.run,
             kwargs={"app": web_app, "host": "127.0.0.1", "port": 8000, "log_level": "error"},
@@ -133,11 +179,14 @@ def main() -> None:
 
     try:
         with Live(build_dashboard(args.iface, args.honeypot_port, dry_run, bind_host), refresh_per_second=2, console=console) as live:
-            while True:
+            while not stop_event.is_set():
                 time.sleep(0.5)
                 live.update(build_dashboard(args.iface, args.honeypot_port, dry_run, bind_host))
-    except KeyboardInterrupt:
+    finally:
         stop_event.set()
+        if args.cleanup_on_exit and not dry_run:
+            removed = responder.cleanup_session_blocks()
+            console.print(f"[bold cyan][*] Removed {removed} session firewall rule(s).[/bold cyan]")
         console.print("\n[bold yellow][*] SentinelNet stopped cleanly.[/bold yellow]")
 
 
