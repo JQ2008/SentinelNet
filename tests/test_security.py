@@ -289,3 +289,49 @@ def test_allowlist_atomic_validation_and_unavailable_backend(tmp_path, monkeypat
 
     monkeypatch.setattr(responder, "resolve_firewall_backend", lambda s=None: (None, "None (Unavailable)"))
     assert responder.block_ip("93.184.216.30", dry_run=False).action == "UNAVAILABLE"
+
+def test_arp_cannot_bypass_autoblock_via_intrusion_chain(monkeypatch):
+    correlator.reset_correlator()
+    cli.reset_response_state()
+    assert correlator.record_tactic("192.168.1.1", "ARP_SPOOF") is None
+    assert correlator.record_tactic("192.168.1.1", "HONEYPOT_HIT") is None
+
+    # Even a forged chain containing ARP_SPOOF must be blocked from auto-response
+    forged_chain = {"type": "INTRUSION_CHAIN", "source_ip": "192.168.1.1", "stages": ["ARP_SPOOF", "HONEYPOT_HIT"]}
+    assert cli.evaluate_alert_response(forged_chain, dry_run=True) == "ARP_INVESTIGATE"
+
+def test_cgnat_protection_and_os_rollback_on_state_write_failure(tmp_path, monkeypatch):
+    monkeypatch.setattr(responder, "ALLOWLIST_FILE", tmp_path / "allowlist.json")
+    monkeypatch.setattr(responder, "STATE_FILE", tmp_path / "firewall_state.json")
+    responder.reset_blocked_cache(clear_state_file=True)
+
+    assert responder.block_ip("100.64.0.1", dry_run=False).action == "SKIPPED"
+
+    cmds = []
+    monkeypatch.setattr(responder.subprocess, "run", lambda cmd, **kw: cmds.append(cmd))
+    monkeypatch.setattr(responder, "_save_state_unlocked", lambda path=None: (_ for _ in ()).throw(OSError("disk full")))
+
+    res = responder.block_ip("93.184.216.95", dry_run=False)
+    assert res.action == "ERROR"
+    fw_cmds = [c for c in cmds if c[0] in ("ufw", "iptables", "ip6tables", "netsh")]
+    assert len(fw_cmds) == 2 and "delete" in " ".join(fw_cmds[1])
+    assert responder.get_active_blocks() == []
+
+def test_threat_intel_expiration_evaluated_dynamically(tmp_path, monkeypatch):
+    feed = tmp_path / "intel.json"
+    feed.write_text('{"feeds": [{"cidr": "93.184.216.0/24", "tag": "TEMP_BAD", "expires_at": 1500}]}', encoding="utf-8")
+    monkeypatch.setattr(enrichment, "INTEL_FILE", feed)
+    enrichment.reset_intel_cache()
+
+    assert enrichment.lookup_ip_tags("93.184.216.34", path=feed, now=1000.0) == ["TEMP_BAD"]
+    assert enrichment.lookup_ip_tags("93.184.216.34", path=feed, now=2000.0) == []
+
+def test_honeypot_get_probe_held_and_web_session_logout():
+    cli.reset_response_state()
+    assert cli.evaluate_alert_response({"type": "HONEYPOT_HIT", "source_ip": "93.184.216.70", "payload": "GET / HTTP/1.1"}, dry_run=True) == "CONFIDENCE_HOLD"
+    assert cli.evaluate_alert_response({"type": "HONEYPOT_HIT", "source_ip": "93.184.216.71", "payload": "POST /login HTTP/1.1 | creds=password=[REDACTED]"}, dry_run=True) == "DRY_RUN_BLOCK"
+
+    client = TestClient(web.app)
+    assert client.post("/api/login", json={"token": web.SESSION_TOKEN}).status_code == 200
+    assert client.post("/api/logout").status_code == 200
+    assert client.get("/api/alerts").status_code == 403

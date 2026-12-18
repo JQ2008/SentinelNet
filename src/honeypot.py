@@ -4,6 +4,7 @@ import os
 import re
 import socket
 import threading
+import time
 from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -15,8 +16,9 @@ SSH_PORT = 2222
 HTTP_PORT = 8080
 TELNET_PORT = 2323
 LOG_RAW_CREDS = False
-REDACT_USERNAMES = False
+REDACT_USERNAMES = True
 MAX_HTTP_BODY = 8192
+MAX_HTTP_DURATION = 5.0
 
 _CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _SENSITIVE_KEYS = ("pass", "pwd", "secret", "token", "key", "auth", "cred")
@@ -166,8 +168,13 @@ def log_alert(service: str, client_ip: str, client_port: int, payload: str, simu
                 logger.info(json.dumps(chain))
 
 def _read_bounded_http_request(conn: socket.socket) -> tuple[str, dict[str, str], str]:
+    deadline = time.monotonic() + MAX_HTTP_DURATION
     buf = bytearray()
     while b"\r\n\r\n" not in buf and len(buf) < MAX_HTTP_BODY:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("HTTP header read deadline exceeded")
+        conn.settimeout(min(2.0, remaining))
         chunk = conn.recv(1024)
         if not chunk:
             break
@@ -188,6 +195,10 @@ def _read_bounded_http_request(conn: socket.socket) -> tuple[str, dict[str, str]
         except ValueError:
             target_len = 0
         while len(body_bytes) < target_len:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("HTTP body read deadline exceeded")
+            conn.settimeout(min(2.0, remaining))
             chunk = conn.recv(min(1024, target_len - len(body_bytes)))
             if not chunk:
                 break

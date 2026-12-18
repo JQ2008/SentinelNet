@@ -2,6 +2,7 @@ import ipaddress
 import json
 import os
 import platform
+import re
 import secrets
 import shutil
 import socket
@@ -9,16 +10,16 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections import OrderedDict, deque
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 
 DEFAULT_ALLOWLIST = {"127.0.0.1", "::1", "0.0.0.0", "::"}
+CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
 ALLOWLIST_FILE = Path("logs/allowlist.json")
 STATE_FILE = Path("logs/firewall_state.json")
 MAX_ACTIVE_BLOCKS = 250
 MAX_BLOCKS_PER_MINUTE = 30
-MAX_IP_LOCKS = 2048
 DEFAULT_BLOCK_TTL = 900
 SUBPROCESS_TIMEOUT = 10.0
 RULE_OWNER_PREFIX = "SentinelNet"
@@ -26,7 +27,8 @@ RULE_OWNER_PREFIX = "SentinelNet"
 _ALLOWLIST_LOCK = threading.Lock()
 _BLOCKED_LOCK = threading.Lock()
 _IP_LOCKS_GUARD = threading.Lock()
-_IP_LOCKS: OrderedDict[str, threading.Lock] = OrderedDict()
+# Maps clean_ip -> [threading.Lock, ref_count]
+_IP_LOCKS: dict[str, list] = {}
 
 _ACTIVE_RULES: dict[str, dict] = {}
 _BLOCK_TIMESTAMPS: deque[float] = deque()
@@ -39,24 +41,48 @@ class BlockResult:
     expires_in: int | None = None
     rule_id: str | None = None
 
-def _get_ip_lock(ip_str: str) -> threading.Lock:
-    with _IP_LOCKS_GUARD:
-        lock = _IP_LOCKS.get(ip_str)
-        if lock is None:
-            while len(_IP_LOCKS) >= MAX_IP_LOCKS:
-                _IP_LOCKS.popitem(last=False)
-            lock = threading.Lock()
-            _IP_LOCKS[ip_str] = lock
-        else:
-            _IP_LOCKS.move_to_end(ip_str)
-        return lock
+class _RefCountedIPLock:
+    def __init__(self, ip_str: str):
+        self.ip_str = ip_str
+        self._lock: threading.Lock | None = None
+
+    def __enter__(self):
+        with _IP_LOCKS_GUARD:
+            entry = _IP_LOCKS.get(self.ip_str)
+            if entry is None:
+                entry = [threading.Lock(), 0]
+                _IP_LOCKS[self.ip_str] = entry
+            entry[1] += 1
+            self._lock = entry[0]
+        self._lock.acquire()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if self._lock is not None:
+            self._lock.release()
+        with _IP_LOCKS_GUARD:
+            entry = _IP_LOCKS.get(self.ip_str)
+            if entry is not None:
+                entry[1] -= 1
+                if entry[1] <= 0:
+                    _IP_LOCKS.pop(self.ip_str, None)
+
+def _is_ufw_active() -> bool:
+    if not shutil.which("ufw"):
+        return False
+    try:
+        res = subprocess.run(["ufw", "status"], capture_output=True, text=True, timeout=3.0)
+        return "status: active" in (res.stdout or "").lower()
+    except Exception:
+        return False
 
 def resolve_firewall_backend(system_name: str | None = None) -> tuple[str | None, str]:
+    """Returns (backend_key, human_label). Verifies UFW is actually active on Linux."""
     os_name = (system_name or platform.system()).lower()
     if os_name == "windows":
         return "netsh", "Windows Firewall (netsh)"
-    if shutil.which("ufw"):
-        return "ufw", "UFW"
+    if _is_ufw_active():
+        return "ufw", "UFW (Active)"
     if shutil.which("iptables"):
         return "iptables", "iptables"
     return None, "None (Unavailable)"
@@ -67,6 +93,18 @@ def get_firewall_backend(system_name: str | None = None) -> str:
 
 def get_default_gateway_ips() -> set[str]:
     gateways: set[str] = set()
+    os_name = platform.system().lower()
+    if os_name == "windows":
+        try:
+            out = subprocess.run(["ipconfig"], capture_output=True, text=True, timeout=3.0).stdout or ""
+            for match in re.findall(r"Default Gateway[.\s]*:\s*([0-9a-fA-F:.]+)", out):
+                norm = _normalize_ip(match)
+                if norm and norm not in ("0.0.0.0", "::"):
+                    gateways.add(norm)
+        except Exception:
+            pass
+        return gateways
+
     route_file = Path("/proc/net/route")
     if route_file.exists():
         try:
@@ -75,9 +113,24 @@ def get_default_gateway_ips() -> set[str]:
                 if len(parts) >= 3 and parts[1] == "00000000":
                     gw_int = int(parts[2], 16)
                     gateways.add(socket.inet_ntoa(gw_int.to_bytes(4, "little")))
-        except (OSError, ValueError):
+        except Exception:
+            pass
+    if shutil.which("ip"):
+        try:
+            out6 = subprocess.run(["ip", "-6", "route", "show", "default"], capture_output=True, text=True, timeout=3.0).stdout or ""
+            for match in re.findall(r"default via ([0-9a-fA-F:]+)", out6):
+                norm = _normalize_ip(match)
+                if norm:
+                    gateways.add(norm)
+        except Exception:
             pass
     return gateways
+
+def _normalize_ip(ip_str: str) -> str | None:
+    try:
+        return str(ipaddress.ip_address(str(ip_str or "").strip()))
+    except ValueError:
+        return None
 
 def get_local_interface_ips() -> set[str]:
     local_ips = set(DEFAULT_ALLOWLIST) | get_default_gateway_ips()
@@ -95,12 +148,6 @@ def get_local_interface_ips() -> set[str]:
         pass
     return local_ips
 
-def _normalize_ip(ip_str: str) -> str | None:
-    try:
-        return str(ipaddress.ip_address(str(ip_str or "").strip()))
-    except ValueError:
-        return None
-
 def load_allowlist(path: Path | None = None) -> set[str]:
     target = path or ALLOWLIST_FILE
     with _ALLOWLIST_LOCK:
@@ -109,12 +156,7 @@ def load_allowlist(path: Path | None = None) -> set[str]:
         try:
             data = json.loads(target.read_text(encoding="utf-8"))
             if isinstance(data, list):
-                valid = set()
-                for item in data:
-                    norm = _normalize_ip(str(item))
-                    if norm:
-                        valid.add(norm)
-                return valid
+                return {norm for item in data if (norm := _normalize_ip(str(item)))}
         except (json.JSONDecodeError, OSError):
             pass
         return set()
@@ -127,10 +169,7 @@ def update_allowlist_atomic(add_ips: set[str] | None = None, path: Path | None =
             try:
                 data = json.loads(target.read_text(encoding="utf-8"))
                 if isinstance(data, list):
-                    for item in data:
-                        norm = _normalize_ip(str(item))
-                        if norm:
-                            current.add(norm)
+                    current = {norm for item in data if (norm := _normalize_ip(str(item)))}
             except (json.JSONDecodeError, OSError):
                 pass
         for raw in (add_ips or set()):
@@ -214,59 +253,51 @@ def is_safe_to_block(
     if ip_obj.is_loopback or ip_obj.is_multicast or ip_obj.is_unspecified or ip_obj.is_link_local or ip_obj.is_reserved:
         return False, "Protected system/loopback/link-local/reserved address"
 
-    if not allow_private and ip_obj.is_private:
-        return False, "Protected RFC1918/private LAN address (pass --allow-private-block to override)"
+    if not allow_private:
+        if ip_obj.is_private or (ip_obj.version == 4 and ip_obj in CGNAT_NETWORK):
+            return False, "Protected private/CGNAT address (pass --allow-private-block to override)"
 
     return True, "Eligible for inbound firewall rule"
 
 def _iptables_bin_for_ip(ip_str: str) -> str:
-    ip_obj = ipaddress.ip_address(ip_str)
-    return "ip6tables" if ip_obj.version == 6 else "iptables"
+    return "ip6tables" if ipaddress.ip_address(ip_str).version == 6 else "iptables"
 
-def build_firewall_command(
-    ip_str: str,
-    rule_id: str = "manual",
-    system_name: str | None = None,
-) -> list[str]:
+def build_firewall_command(ip_str: str, rule_id: str = "manual", system_name: str | None = None) -> list[str]:
     clean_ip = _normalize_ip(ip_str)
     if not clean_ip:
         raise ValueError(f"Invalid IP address: {ip_str!r}")
     owner_tag = f"{RULE_OWNER_PREFIX}:{rule_id}"
     backend, _ = resolve_firewall_backend(system_name)
     if backend == "netsh":
-        return [
-            "netsh", "advfirewall", "firewall", "add", "rule",
-            f"name={RULE_OWNER_PREFIX}_Block_{clean_ip}_{rule_id}",
-            "dir=in", "action=block", f"remoteip={clean_ip}",
-        ]
+        return ["netsh", "advfirewall", "firewall", "add", "rule", f"name={RULE_OWNER_PREFIX}_Block_{clean_ip}_{rule_id}", "dir=in", "action=block", f"remoteip={clean_ip}"]
     if backend == "ufw":
         return ["ufw", "deny", "from", clean_ip, "comment", owner_tag]
     if backend == "iptables":
-        ipt = _iptables_bin_for_ip(clean_ip)
-        return [ipt, "-I", "INPUT", "-s", clean_ip, "-m", "comment", "--comment", owner_tag, "-j", "DROP"]
-    raise RuntimeError("No supported firewall backend (netsh, ufw, or iptables) is available")
+        return [_iptables_bin_for_ip(clean_ip), "-I", "INPUT", "-s", clean_ip, "-m", "comment", "--comment", owner_tag, "-j", "DROP"]
+    raise RuntimeError("No active supported firewall backend (netsh, ufw, or iptables) is available")
 
-def build_unblock_command(
-    ip_str: str,
-    rule_id: str = "manual",
-    system_name: str | None = None,
-) -> list[str]:
+def build_unblock_command(ip_str: str, rule_id: str = "manual", system_name: str | None = None) -> list[str]:
     clean_ip = _normalize_ip(ip_str)
     if not clean_ip:
         raise ValueError(f"Invalid IP address: {ip_str!r}")
     owner_tag = f"{RULE_OWNER_PREFIX}:{rule_id}"
     backend, _ = resolve_firewall_backend(system_name)
     if backend == "netsh":
-        return [
-            "netsh", "advfirewall", "firewall", "delete", "rule",
-            f"name={RULE_OWNER_PREFIX}_Block_{clean_ip}_{rule_id}",
-        ]
+        return ["netsh", "advfirewall", "firewall", "delete", "rule", f"name={RULE_OWNER_PREFIX}_Block_{clean_ip}_{rule_id}"]
     if backend == "ufw":
         return ["ufw", "delete", "deny", "from", clean_ip, "comment", owner_tag]
     if backend == "iptables":
-        ipt = _iptables_bin_for_ip(clean_ip)
-        return [ipt, "-D", "INPUT", "-s", clean_ip, "-m", "comment", "--comment", owner_tag, "-j", "DROP"]
-    raise RuntimeError("No supported firewall backend (netsh, ufw, or iptables) is available")
+        return [_iptables_bin_for_ip(clean_ip), "-D", "INPUT", "-s", clean_ip, "-m", "comment", "--comment", owner_tag, "-j", "DROP"]
+    raise RuntimeError("No active supported firewall backend (netsh, ufw, or iptables) is available")
+
+def _rollback_reservation(clean_ip: str, reserved_ts: float | None) -> None:
+    with _BLOCKED_LOCK:
+        _ACTIVE_RULES.pop(clean_ip, None)
+        if reserved_ts is not None:
+            try:
+                _BLOCK_TIMESTAMPS.remove(reserved_ts)
+            except ValueError:
+                pass
 
 def block_ip(
     ip_str: str,
@@ -290,26 +321,24 @@ def block_ip(
         return BlockResult(ip=clean_ip, action="SKIPPED", reason=reason)
 
     effective_ttl = ttl_seconds if (ttl_seconds is not None and ttl_seconds > 0) else None
-    ip_lock = _get_ip_lock(clean_ip)
 
-    with ip_lock:
+    with _RefCountedIPLock(clean_ip):
         now = time.monotonic()
-        reserved_slot = False
+        reserved_ts: float | None = None
         with _BLOCKED_LOCK:
             existing = _ACTIVE_RULES.get(clean_ip)
             if existing is not None:
                 if force and not dry_run:
+                    prev_exp = existing.get("expires_mono")
                     existing["expires_mono"] = (now + effective_ttl) if effective_ttl else None
-                    _save_state_unlocked()
+                    try:
+                        _save_state_unlocked()
+                    except OSError as exc:
+                        existing["expires_mono"] = prev_exp
+                        return BlockResult(ip=clean_ip, action="ERROR", reason=f"State persistence failed: {exc}")
                 exp = existing.get("expires_mono")
                 rem = max(0, int(exp - now)) if exp is not None else None
-                return BlockResult(
-                    ip=clean_ip,
-                    action="ALREADY_BLOCKED",
-                    reason="Owned firewall rule already active (idempotent)",
-                    expires_in=rem,
-                    rule_id=existing.get("rule_id"),
-                )
+                return BlockResult(ip=clean_ip, action="ALREADY_BLOCKED", reason="Owned firewall rule already active", expires_in=rem, rule_id=existing.get("rule_id"))
 
             while _BLOCK_TIMESTAMPS and (now - _BLOCK_TIMESTAMPS[0]) > 60.0:
                 _BLOCK_TIMESTAMPS.popleft()
@@ -323,57 +352,47 @@ def block_ip(
             if not dry_run:
                 _ACTIVE_RULES[clean_ip] = {"expires_mono": None, "rule_id": rule_id}
                 _BLOCK_TIMESTAMPS.append(now)
-                reserved_slot = True
+                reserved_ts = now
 
         try:
             cmd = build_firewall_command(clean_ip, rule_id=rule_id)
         except RuntimeError as exc:
-            if reserved_slot:
-                with _BLOCKED_LOCK:
-                    _ACTIVE_RULES.pop(clean_ip, None)
-                    if _BLOCK_TIMESTAMPS:
-                        _BLOCK_TIMESTAMPS.pop()
+            if reserved_ts is not None:
+                _rollback_reservation(clean_ip, reserved_ts)
             return BlockResult(ip=clean_ip, action="UNAVAILABLE", reason=str(exc))
 
         if dry_run:
-            return BlockResult(
-                ip=clean_ip,
-                action="DRY_RUN_BLOCK",
-                reason=f"Would execute: {' '.join(cmd)}",
-                expires_in=effective_ttl,
-                rule_id=rule_id,
-            )
+            return BlockResult(ip=clean_ip, action="DRY_RUN_BLOCK", reason=f"Would execute: {' '.join(cmd)}", expires_in=effective_ttl, rule_id=rule_id)
 
         try:
             subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT)
-            applied_at = time.monotonic()
-            with _BLOCKED_LOCK:
-                _ACTIVE_RULES[clean_ip] = {
-                    "expires_mono": (applied_at + effective_ttl) if effective_ttl else None,
-                    "rule_id": rule_id,
-                }
-                _save_state_unlocked()
-            return BlockResult(
-                ip=clean_ip,
-                action="BLOCKED",
-                reason=f"Applied owned rule {RULE_OWNER_PREFIX}:{rule_id} via {cmd[0]}",
-                expires_in=effective_ttl,
-                rule_id=rule_id,
-            )
-        except (FileNotFoundError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
-            with _BLOCKED_LOCK:
-                _ACTIVE_RULES.pop(clean_ip, None)
-                if _BLOCK_TIMESTAMPS:
-                    _BLOCK_TIMESTAMPS.pop()
+        except Exception as exc:
+            _rollback_reservation(clean_ip, reserved_ts)
             return BlockResult(ip=clean_ip, action="ERROR", reason=str(exc))
+
+        applied_at = time.monotonic()
+        try:
+            with _BLOCKED_LOCK:
+                _ACTIVE_RULES[clean_ip] = {"expires_mono": (applied_at + effective_ttl) if effective_ttl else None, "rule_id": rule_id}
+                _save_state_unlocked()
+        except OSError as exc:
+            # Roll back OS rule if persistence fails so OS firewall never outlives state tracking
+            try:
+                undo_cmd = build_unblock_command(clean_ip, rule_id=rule_id)
+                subprocess.run(undo_cmd, check=False, capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT)
+            except Exception:
+                pass
+            _rollback_reservation(clean_ip, reserved_ts)
+            return BlockResult(ip=clean_ip, action="ERROR", reason=f"Rolled back OS rule after state write failure: {exc}")
+
+        return BlockResult(ip=clean_ip, action="BLOCKED", reason=f"Applied owned rule {RULE_OWNER_PREFIX}:{rule_id} via {cmd[0]}", expires_in=effective_ttl, rule_id=rule_id)
 
 def unblock_ip(ip_str: str, dry_run: bool = False) -> BlockResult:
     clean_ip = _normalize_ip(ip_str)
     if not clean_ip:
         return BlockResult(ip=str(ip_str), action="SKIPPED", reason="Invalid IP address format")
 
-    ip_lock = _get_ip_lock(clean_ip)
-    with ip_lock:
+    with _RefCountedIPLock(clean_ip):
         with _BLOCKED_LOCK:
             existing = _ACTIVE_RULES.get(clean_ip)
         if existing is None:
@@ -386,12 +405,7 @@ def unblock_ip(ip_str: str, dry_run: bool = False) -> BlockResult:
             return BlockResult(ip=clean_ip, action="UNAVAILABLE", reason=str(exc))
 
         if dry_run:
-            return BlockResult(
-                ip=clean_ip,
-                action="DRY_RUN_UNBLOCK",
-                reason=f"Would execute: {' '.join(cmd)} (state preserved)",
-                rule_id=rule_id,
-            )
+            return BlockResult(ip=clean_ip, action="DRY_RUN_UNBLOCK", reason=f"Would execute: {' '.join(cmd)} (state preserved)", rule_id=rule_id)
 
         try:
             subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT)
@@ -399,11 +413,10 @@ def unblock_ip(ip_str: str, dry_run: bool = False) -> BlockResult:
                 _ACTIVE_RULES.pop(clean_ip, None)
                 _save_state_unlocked()
             return BlockResult(ip=clean_ip, action="UNBLOCKED", reason=f"Removed owned rule {RULE_OWNER_PREFIX}:{rule_id}", rule_id=rule_id)
-        except (FileNotFoundError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        except Exception as exc:
             return BlockResult(ip=clean_ip, action="ERROR", reason=str(exc))
 
 def reconcile_persisted_blocks(path: Path | None = None, dry_run: bool = False) -> dict[str, list[str]]:
-    """Validates persisted state JSON on startup, restores active rules, and retains expired rules until OS removal succeeds."""
     target = path or STATE_FILE
     restored: list[str] = []
     expired_removed: list[str] = []
@@ -418,7 +431,7 @@ def reconcile_persisted_blocks(path: Path | None = None, dry_run: bool = False) 
         if not isinstance(payload, dict) or not isinstance(payload.get("blocks"), dict):
             raise ValueError("Invalid firewall state schema")
         blocks = payload["blocks"]
-    except (OSError, json.JSONDecodeError, ValueError, TypeError):
+    except Exception:
         corrupted = True
         blocks = {}
 
@@ -460,45 +473,30 @@ def reconcile_persisted_blocks(path: Path | None = None, dry_run: bool = False) 
         with _BLOCKED_LOCK:
             _save_state_unlocked(target)
 
-    return {
-        "restored": sorted(restored),
-        "expired": sorted(expired_removed),
-        "retained": sorted(expired_retained),
-    }
+    return {"restored": sorted(restored), "expired": sorted(expired_removed), "retained": sorted(expired_retained)}
 
 def get_active_blocks(now: float | None = None) -> list[dict]:
     ts = time.monotonic() if now is None else now
     with _BLOCKED_LOCK:
-        items = []
-        for ip, meta in sorted(_ACTIVE_RULES.items()):
-            exp = meta.get("expires_mono")
-            rem = max(0, int(exp - ts)) if exp is not None else None
-            items.append({"ip": ip, "remaining_seconds": rem, "rule_id": meta.get("rule_id", "")})
-        return items
+        return [
+            {
+                "ip": ip,
+                "remaining_seconds": max(0, int(meta["expires_mono"] - ts)) if meta.get("expires_mono") is not None else None,
+                "rule_id": meta.get("rule_id", ""),
+            }
+            for ip, meta in sorted(_ACTIVE_RULES.items())
+        ]
 
 def reap_expired_blocks(now: float | None = None) -> list[str]:
     ts = time.monotonic() if now is None else now
     with _BLOCKED_LOCK:
-        expired = [
-            ip for ip, meta in _ACTIVE_RULES.items()
-            if meta.get("expires_mono") is not None and ts >= meta["expires_mono"]
-        ]
-    unblocked = []
-    for ip in expired:
-        res = unblock_ip(ip, dry_run=False)
-        if res.action == "UNBLOCKED":
-            unblocked.append(ip)
-    return unblocked
+        expired = [ip for ip, meta in _ACTIVE_RULES.items() if meta.get("expires_mono") is not None and ts >= meta["expires_mono"]]
+    return [ip for ip in expired if unblock_ip(ip, dry_run=False).action == "UNBLOCKED"]
 
 def cleanup_session_blocks() -> dict[str, list[str]]:
     with _BLOCKED_LOCK:
         ips = sorted(_ACTIVE_RULES.keys())
-    removed: list[str] = []
-    failed: list[str] = []
+    removed, failed = [], []
     for ip in ips:
-        res = unblock_ip(ip, dry_run=False)
-        if res.action == "UNBLOCKED":
-            removed.append(ip)
-        else:
-            failed.append(ip)
+        (removed if unblock_ip(ip, dry_run=False).action == "UNBLOCKED" else failed).append(ip)
     return {"removed": removed, "failed": failed}

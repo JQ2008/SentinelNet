@@ -14,9 +14,9 @@ from pathlib import Path
 from src import correlator, enrichment
 
 try:
-    from scapy.all import get_if_list, sniff, wrpcap, ARP, DNS, DNSQR, IP, IPv6, TCP
+    from scapy.all import get_if_list, sniff, wrpcap, ARP, DNS, DNSQR, Ether, IP, IPv6, TCP
 except ImportError:
-    get_if_list = sniff = wrpcap = ARP = DNS = DNSQR = IP = IPv6 = TCP = None
+    get_if_list = sniff = wrpcap = ARP = DNS = DNSQR = Ether = IP = IPv6 = TCP = None
 
 LOG_FILE = Path("logs/alerts.jsonl")
 EVIDENCE_DIR = Path("logs/evidence")
@@ -30,6 +30,7 @@ MAX_PCAP_BYTES = 50 * 1024 * 1024
 MAX_TRACKED_IPS = 5000
 MAX_EVENTS_PER_IP = 128
 EVIDENCE_PACKET_WINDOW = 60
+ARP_TTL_SECONDS = 1800.0
 
 _CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _STATE_LOCK = threading.Lock()
@@ -129,26 +130,48 @@ def _packet_matches_ip(pkt, target_ip: str) -> bool:
         return True
     return False
 
+def _prune_manifest() -> None:
+    manifest = EVIDENCE_DIR / "manifest.jsonl"
+    if not manifest.exists():
+        return
+    try:
+        kept = []
+        for line in manifest.read_text(encoding="utf-8").splitlines():
+            try:
+                obj = json.loads(line)
+                fname = obj.get("filename", "")
+                if fname and (EVIDENCE_DIR / fname).exists():
+                    kept.append(json.dumps(obj))
+            except Exception:
+                continue
+        manifest.write_text(("\n".join(kept) + "\n") if kept else "", encoding="utf-8")
+    except OSError:
+        pass
+
 def enforce_pcap_limits() -> None:
     if not EVIDENCE_DIR.exists():
         return
-    # Only rotate SentinelNet-managed PCAP files (stamped YYYYMMDDTHHMMSS_...)
-    existing = sorted(
-        [p for p in EVIDENCE_DIR.glob("20*.pcap") if p.is_file()],
-        key=lambda p: p.stat().st_mtime,
-    )
-    while len(existing) > MAX_PCAP_FILES:
-        oldest = existing.pop(0)
-        oldest.unlink(missing_ok=True)
-    total_bytes = sum(p.stat().st_size for p in existing if p.exists())
-    while existing and total_bytes > MAX_PCAP_BYTES:
-        oldest = existing.pop(0)
+    items = []
+    for p in EVIDENCE_DIR.glob("20*.pcap"):
         try:
-            size = oldest.stat().st_size
-            oldest.unlink(missing_ok=True)
-            total_bytes -= size
+            st = p.stat()
+            items.append((st.st_mtime, st.st_size, p))
         except OSError:
             continue
+    items.sort(key=lambda t: t[0])
+    removed_any = False
+    while len(items) > MAX_PCAP_FILES:
+        _, _, oldest = items.pop(0)
+        oldest.unlink(missing_ok=True)
+        removed_any = True
+    total_bytes = sum(sz for _, sz, _ in items)
+    while items and total_bytes > MAX_PCAP_BYTES:
+        _, sz, oldest = items.pop(0)
+        oldest.unlink(missing_ok=True)
+        total_bytes -= sz
+        removed_any = True
+    if removed_any:
+        _prune_manifest()
 
 def _record_evidence_manifest(pcap_path: Path, alert_type: str, src_ip: str, pkt_count: int) -> None:
     try:
@@ -282,17 +305,33 @@ def handle_arp(pkt, simulated: bool = False) -> None:
         return
 
     now = time.monotonic()
+    if Ether is not None and pkt.haslayer(Ether):
+        eth_src = sanitize_untrusted(pkt[Ether].src, max_len=32).lower()
+        if eth_src and eth_src != src_mac:
+            if should_alert("ARP_SPOOF", src_ip, now):
+                log_arp_alert(src_ip, eth_src, src_mac, simulated=simulated)
+            return
+
     with _STATE_LOCK:
         entry = arp_table.get(src_ip)
+        if entry is not None and entry.get("status") != "TRUSTED":
+            seen_at = float(entry.get("seen_at", now))
+            if (now - seen_at) > ARP_TTL_SECONDS:
+                arp_table.pop(src_ip, None)
+                entry = None
+
         if entry is None:
             if len(arp_table) >= MAX_TRACKED_IPS:
-                arp_table.pop(next(iter(arp_table)))
-            arp_table[src_ip] = {"mac": src_mac, "status": "OBSERVED"}
+                evict_key = next((k for k, v in arp_table.items() if v.get("status") != "TRUSTED"), None)
+                if evict_key:
+                    arp_table.pop(evict_key, None)
+            arp_table[src_ip] = {"mac": src_mac, "status": "OBSERVED", "seen_at": str(now)}
             return
+
         known_mac = entry["mac"]
         if known_mac == src_mac:
+            entry["seen_at"] = str(now)
             return
-        # Pin the original/trusted MAC rather than letting an attacker poison the baseline
         if entry.get("status") != "TRUSTED":
             entry["status"] = "SPOOF_SUSPECT"
 
@@ -346,7 +385,8 @@ def analyze_packet(pkt, simulated: bool = False) -> None:
         return
 
     tcp = pkt[TCP]
-    if tcp.flags != "S":
+    flags_val = int(tcp.flags)
+    if (flags_val & 0x02) == 0 or (flags_val & 0x10) != 0:
         return
 
     dst_port = int(tcp.dport)
