@@ -17,7 +17,7 @@
     button.danger { background: #450a0a; border-color: #991b1b; }
     button.primary { background: #0284c7; border-color: #0284c7; font-weight: 600; }
     button.sm { padding: 3px 9px; font-size: 0.76rem; margin-left: 6px; }
-    .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(165px, 1fr)); gap: 14px; margin-bottom: 18px; }
+    .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 14px; margin-bottom: 18px; }
     .card { background: #111827; border: 1px solid #1f2937; border-radius: 8px; padding: 14px; }
     .card span { display: block; font-size: 0.76rem; color: #94a3b8; text-transform: uppercase; }
     .card strong { font-size: 1.65rem; color: #f8fafc; }
@@ -25,6 +25,8 @@
     th, td { text-align: left; padding: 11px 14px; border-bottom: 1px solid #1f2937; font-size: 0.88rem; }
     th { background: #1e293b; color: #94a3b8; }
     .badge { padding: 3px 8px; border-radius: 4px; font-weight: 700; font-size: 0.75rem; background: #7f1d1d; color: #fecaca; }
+    .badge.sim { background: #1e3a8a; color: #bfdbfe; margin-left: 6px; }
+    .warn-banner { background: #451a03; border: 1px solid #b45309; color: #fde68a; padding: 10px 14px; border-radius: 6px; margin-bottom: 14px; font-size: 0.85rem; }
     code { color: #7dd3fc; }
     .hidden { display: none; }
   </style>
@@ -32,8 +34,8 @@
 <body>
   <header>
     <div>
-      <h1>SentinelNet v2.2 — Security Operations Center</h1>
-      <small style="color:#64748b;">Localhost Control Plane (127.0.0.1) &bull; Session Token Active</small>
+      <h1>SentinelNet v2.4 — Security Operations Center</h1>
+      <small style="color:#64748b;">Localhost Control Plane (127.0.0.1) &bull; Authenticated Session</small>
     </div>
     <div style="display:flex;gap:8px;flex-wrap:wrap;">
       <button class="sim" onclick="sim('port_scan')">+ Sim Port Scan</button>
@@ -42,8 +44,10 @@
       <button class="primary" onclick="downloadFile('/api/report', 'sentinelnet_incident_report.json')">Export JSON Report</button>
     </div>
   </header>
+  <div id="integrity-banner" class="warn-banner hidden"></div>
   <div class="cards">
-    <div class="card"><span>Total Alerts</span><strong id="c-total">0</strong></div>
+    <div class="card"><span>Production Alerts</span><strong id="c-total">0</strong></div>
+    <div class="card"><span>Simulated Events</span><strong id="c-sim">0</strong></div>
     <div class="card"><span>Honeypot Hits</span><strong id="c-hp">0</strong></div>
     <div class="card"><span>Port Scans</span><strong id="c-scan">0</strong></div>
     <div class="card"><span>ARP / DNS Threats</span><strong id="c-adv">0</strong></div>
@@ -76,7 +80,7 @@
   </div>
   <div id="view-arp" class="hidden">
     <table>
-      <thead><tr><th>Discovered IP Address</th><th>Hardware MAC Address</th><th>Status</th></tr></thead>
+      <thead><tr><th>Discovered IP Address</th><th>Hardware MAC Address</th><th>Baseline Status</th></tr></thead>
       <tbody id="arp-rows"></tbody>
     </table>
   </div>
@@ -94,9 +98,7 @@
     </div>
   </div>
   <script>
-    const TOKEN = document.querySelector('meta[name="sentinel-token"]')?.content
-      || new URLSearchParams(window.location.search).get('token')
-      || '';
+    const TOKEN = document.querySelector('meta[name="sentinel-token"]')?.content || '';
 
     function authHeaders(extra = {}) {
       return Object.assign({ 'X-Sentinel-Token': TOKEN }, extra);
@@ -185,6 +187,9 @@
 
         const tdType = document.createElement('td');
         tdType.appendChild(el('span', a.type || 'UNKNOWN', 'badge'));
+        if (a.simulated) {
+          tdType.appendChild(el('span', 'SIMULATED', 'badge sim'));
+        }
         tr.appendChild(tdType);
 
         tr.appendChild(el('td', a.service || '-'));
@@ -222,7 +227,7 @@
       const tbody = document.getElementById('arp-rows');
       if (!arpTable.length) {
         const tr = document.createElement('tr');
-        const td = el('td', 'No ARP replies observed yet (run with --iface wlan0 for LAN discovery)');
+        const td = el('td', 'No ARP traffic observed yet (run with --iface wlan0 for LAN discovery)');
         td.colSpan = 3;
         tr.appendChild(td);
         tbody.replaceChildren(tr);
@@ -234,7 +239,8 @@
         tdIp.appendChild(el('code', r.ip));
         const tdMac = document.createElement('td');
         tdMac.appendChild(el('code', r.mac));
-        tr.append(tdIp, tdMac, el('td', 'Verified Baseline'));
+        const label = r.status === 'TRUSTED' ? 'Trusted Static Baseline' : (r.status === 'SPOOF_SUSPECT' ? 'Spoof Suspect (Pinned)' : 'Observed Baseline');
+        tr.append(tdIp, tdMac, el('td', label));
         return tr;
       });
       tbody.replaceChildren(...rows);
@@ -310,10 +316,19 @@
       if (!res.ok) return;
       const data = await res.json();
       document.getElementById('c-total').textContent = data.total;
+      document.getElementById('c-sim').textContent = data.simulated_total || 0;
       document.getElementById('c-hp').textContent = data.by_type.HONEYPOT_HIT || 0;
       document.getElementById('c-scan').textContent = data.by_type.PORT_SCAN || 0;
       document.getElementById('c-adv').textContent = (data.by_type.ARP_SPOOF || 0) + (data.by_type.DNS_TUNNEL || 0);
       document.getElementById('c-pcap').textContent = data.pcaps.length;
+
+      const banner = document.getElementById('integrity-banner');
+      if (data.corrupted_lines > 0) {
+        banner.textContent = 'Log Integrity Warning: ' + data.corrupted_lines + ' malformed JSONL record(s) skipped in alerts.jsonl.';
+        banner.classList.remove('hidden');
+      } else {
+        banner.classList.add('hidden');
+      }
 
       const blocks = data.active_blocks || [];
       const blockedSet = new Set(blocks.map(b => b.ip));

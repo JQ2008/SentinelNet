@@ -2,10 +2,12 @@ import hmac
 import ipaddress
 import json
 import secrets
-from collections import Counter
+import threading
+import time
+from collections import Counter, defaultdict, deque
 from datetime import datetime, timezone
 from pathlib import Path
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import Cookie, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel
 
@@ -18,126 +20,244 @@ from src import detector, honeypot, responder
 
 LOG_FILE = Path("logs/alerts.jsonl")
 TEMPLATE_FILE = Path(__file__).parent / "dashboard.html"
-SESSION_TOKEN = secrets.token_urlsafe(16)
+SESSION_TOKEN = secrets.token_urlsafe(24)
 ACTIVE_BLOCK_MODE = False
 BLOCK_TTL_SECONDS = responder.DEFAULT_BLOCK_TTL
+
+_RATE_LOCK = threading.Lock()
+_REQUEST_TIMES: dict[str, deque[float]] = defaultdict(deque)
+_FAILED_LOGINS: dict[str, deque[float]] = defaultdict(deque)
+_SESSIONS: dict[str, str] = {}  # session_cookie_id -> csrf_token
+
 app = FastAPI(title="SentinelNet Interactive Web SOC")
+
+LOGIN_PAGE_HTML = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"><title>SentinelNet SOC Login</title>
+<style>body{font-family:system-ui,sans-serif;background:#0b0f17;color:#e2e8f0;display:flex;justify-content:center;align-items:center;height:100vh;margin:0}
+.box{background:#111827;border:1px solid #1f2937;padding:28px;border-radius:10px;width:340px}
+h2{margin:0 0 8px;color:#38bdf8;font-size:1.25rem}p{color:#94a3b8;font-size:0.85rem;margin:0 0 16px}
+input{width:100%;box-sizing:border-box;padding:10px;background:#1e293b;border:1px solid #334155;border-radius:6px;color:#fff;margin-bottom:12px}
+button{width:100%;padding:10px;background:#0284c7;border:none;border-radius:6px;color:#fff;font-weight:600;cursor:pointer}
+.err{color:#fca5a5;font-size:0.82rem;margin-top:10px}</style></head>
+<body><div class="box"><h2>SentinelNet SOC</h2><p>Enter the local startup session token (saved to logs/.session_token).</p>
+<form id="f"><input id="tok" type="password" placeholder="Session Token" required autocomplete="off">
+<button type="submit">Unlock Dashboard</button><div id="err" class="err"></div></form></div>
+<script>document.getElementById('f').addEventListener('submit',async e=>{e.preventDefault();
+const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:document.getElementById('tok').value})});
+if(r.ok){window.location.reload();}else{document.getElementById('err').textContent='Invalid token or rate limited.';}});</script></body></html>"""
 
 class IpAction(BaseModel):
     ip: str
     ttl_seconds: int | None = None
 
-def verify_token(x_sentinel_token: str | None = None) -> None:
-    provided = (x_sentinel_token or "").encode("utf-8")
-    expected = SESSION_TOKEN.encode("utf-8")
-    if not provided or not hmac.compare_digest(provided, expected):
-        raise HTTPException(status_code=403, detail="Invalid or missing X-Sentinel-Token header")
+class LoginRequest(BaseModel):
+    token: str
 
-def read_alerts(limit: int = 200) -> list[dict]:
+@app.middleware("http")
+async def security_headers_and_rate_limit(request: Request, call_next):
+    client_ip = request.client.host if request.client else "unknown"
+    now = time.monotonic()
+    with _RATE_LOCK:
+        dq = _REQUEST_TIMES[client_ip]
+        while dq and (now - dq[0]) > 60.0:
+            dq.popleft()
+        if len(dq) >= 120:
+            return JSONResponse(status_code=429, content={"detail": "Rate limit exceeded"})
+        dq.append(now)
+
+    response = await call_next(request)
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+    response.headers["Pragma"] = "no-cache"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
+
+def _is_authenticated_session(session_id: str | None) -> bool:
+    if not session_id:
+        return False
+    with _RATE_LOCK:
+        return session_id in _SESSIONS
+
+def verify_auth(
+    x_sentinel_token: str | None = None,
+    sentinel_session: str | None = None,
+    require_csrf_for_cookie: bool = True,
+) -> None:
+    # 1. Direct API header auth (CLI / programmatic clients)
+    if x_sentinel_token:
+        provided = x_sentinel_token.encode("utf-8")
+        if hmac.compare_digest(provided, SESSION_TOKEN.encode("utf-8")):
+            return
+        with _RATE_LOCK:
+            expected_csrf = _SESSIONS.get(sentinel_session or "")
+        if expected_csrf and hmac.compare_digest(provided, expected_csrf.encode("utf-8")):
+            return
+
+    # 2. Cookie-only allowed only on safe GETs when CSRF header isn't mandatory
+    if not require_csrf_for_cookie and _is_authenticated_session(sentinel_session):
+        return
+
+    raise HTTPException(status_code=403, detail="Unauthorized: valid session or X-Sentinel-Token required")
+
+def read_alerts(limit: int = 200) -> tuple[list[dict], int]:
     if not LOG_FILE.exists():
-        return []
+        return [], 0
     alerts = []
+    corrupted = 0
     for line in LOG_FILE.read_text(encoding="utf-8").splitlines():
-        try:
-            alerts.append(json.loads(line))
-        except json.JSONDecodeError:
+        if not line.strip():
             continue
-    return list(reversed(alerts[-limit:]))
+        try:
+            obj = json.loads(line)
+            if isinstance(obj, dict):
+                alerts.append(obj)
+            else:
+                corrupted += 1
+        except json.JSONDecodeError:
+            corrupted += 1
+    return list(reversed(alerts[-limit:])), corrupted
 
 def list_pcaps() -> list[dict]:
     if not detector.EVIDENCE_DIR.exists():
         return []
-    files = sorted(detector.EVIDENCE_DIR.glob("*.pcap"), key=lambda p: p.stat().st_mtime, reverse=True)
-    return [
-        {
-            "filename": p.name,
-            "size_kb": round(p.stat().st_size / 1024, 2),
-            "modified": datetime.fromtimestamp(p.stat().st_mtime, tz=timezone.utc).isoformat()[:19].replace("T", " "),
-        }
-        for p in files[:50]
-    ]
+    entries = []
+    for p in sorted(detector.EVIDENCE_DIR.glob("*.pcap"), key=lambda x: x.name, reverse=True)[:50]:
+        try:
+            st = p.stat()
+            entries.append({
+                "filename": p.name,
+                "size_kb": round(st.st_size / 1024, 2),
+                "modified": datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat()[:19].replace("T", " "),
+            })
+        except OSError:
+            continue
+    return entries
+
+@app.post("/api/login")
+def login(payload: LoginRequest, request: Request, response: Response):
+    client_ip = request.client.host if request.client else "unknown"
+    now = time.monotonic()
+    with _RATE_LOCK:
+        fails = _FAILED_LOGINS[client_ip]
+        while fails and (now - fails[0]) > 60.0:
+            fails.popleft()
+        if len(fails) >= 5:
+            raise HTTPException(status_code=429, detail="Too many failed login attempts")
+
+    if not payload.token or not hmac.compare_digest(payload.token.encode("utf-8"), SESSION_TOKEN.encode("utf-8")):
+        with _RATE_LOCK:
+            _FAILED_LOGINS[client_ip].append(now)
+        raise HTTPException(status_code=403, detail="Invalid session token")
+
+    session_id = secrets.token_urlsafe(24)
+    csrf_token = secrets.token_urlsafe(16)
+    with _RATE_LOCK:
+        _SESSIONS[session_id] = csrf_token
+    response.set_cookie(
+        key="sentinel_session",
+        value=session_id,
+        httponly=True,
+        samesite="strict",
+        path="/",
+    )
+    return {"status": "authenticated"}
 
 @app.get("/api/alerts")
 def get_alerts(
     threat_type: str = "ALL",
     q: str = "",
+    include_simulated: bool = True,
     x_sentinel_token: str | None = Header(default=None),
+    sentinel_session: str | None = Cookie(default=None),
 ):
-    verify_token(x_sentinel_token)
-    alerts = read_alerts(limit=200)
-    by_type = Counter(a.get("type", "UNKNOWN") for a in alerts)
-    by_ip = Counter(a.get("source_ip", "unknown") for a in alerts)
+    verify_auth(x_sentinel_token, sentinel_session, require_csrf_for_cookie=False)
+    alerts, corrupted_lines = read_alerts(limit=200)
+    prod_alerts = [a for a in alerts if not a.get("simulated")]
+    sim_count = len(alerts) - len(prod_alerts)
 
-    filtered = alerts
+    by_type = Counter(a.get("type", "UNKNOWN") for a in prod_alerts)
+    by_ip = Counter(a.get("source_ip", "unknown") for a in prod_alerts)
+
+    filtered = alerts if include_simulated else prod_alerts
     if threat_type != "ALL":
         filtered = [a for a in filtered if a.get("type") == threat_type]
     if q.strip():
         needle = q.strip().lower()
         filtered = [a for a in filtered if needle in json.dumps(a).lower()]
 
-    shared_allowlist = sorted(responder.load_allowlist())
     return {
-        "total": len(alerts),
+        "total": len(prod_alerts),
+        "simulated_total": sim_count,
+        "corrupted_lines": corrupted_lines,
         "by_type": dict(by_type),
         "top_attackers": by_ip.most_common(5),
-        "allowlist": shared_allowlist,
+        "allowlist": sorted(responder.load_allowlist()),
         "active_blocks": responder.get_active_blocks(),
         "active_block_mode": ACTIVE_BLOCK_MODE,
-        "arp_table": [{"ip": ip, "mac": mac} for ip, mac in sorted(detector.arp_table.items())],
+        "arp_table": [
+            {"ip": ip, "mac": meta["mac"], "status": meta.get("status", "OBSERVED")}
+            for ip, meta in sorted(detector.get_arp_snapshot().items())
+        ],
         "pcaps": list_pcaps(),
         "alerts": filtered[:40],
     }
 
 @app.post("/api/simulate/{scenario}")
-def simulate_attack(scenario: str, x_sentinel_token: str | None = Header(default=None)):
-    verify_token(x_sentinel_token)
+def simulate_attack(
+    scenario: str,
+    x_sentinel_token: str | None = Header(default=None),
+    sentinel_session: str | None = Cookie(default=None),
+):
+    verify_auth(x_sentinel_token, sentinel_session, require_csrf_for_cookie=True)
     if scenario == "port_scan":
         if IP is None:
             raise HTTPException(status_code=503, detail="Scapy unavailable for packet simulation")
-        detector.port_history.clear()
-        detector.last_alerted.pop(("PORT_SCAN", "198.51.100.77"), None)
+        detector.reset_port_history("198.51.100.77")
         for port in range(4000, 4012):
-            detector.analyze_packet(IP(src="198.51.100.77", dst="10.0.0.1") / TCP(dport=port, flags="S"))
+            detector.analyze_packet(IP(src="198.51.100.77", dst="10.0.0.1") / TCP(dport=port, flags="S"), simulated=True)
         return {"status": "ok", "simulated": "PORT_SCAN"}
 
     if scenario == "dns_tunnel":
         if IP is None:
             raise HTTPException(status_code=503, detail="Scapy unavailable for packet simulation")
-        detector.last_alerted.pop(("DNS_TUNNEL", "198.51.100.88"), None)
+        detector.clear_cooldown("DNS_TUNNEL", "198.51.100.88")
         qname = "x9k8m7n6b5v4c3x2z1a9s8d7f6g5h4j3k2l1p0o9i8u7.c2-exfil.example.net"
-        detector.analyze_packet(IP(src="198.51.100.88", dst="8.8.8.8") / UDP(dport=53) / DNS(rd=1, qd=DNSQR(qname=qname)))
+        detector.analyze_packet(
+            IP(src="198.51.100.88", dst="8.8.8.8") / UDP(dport=53) / DNS(rd=1, qd=DNSQR(qname=qname)),
+            simulated=True,
+        )
         return {"status": "ok", "simulated": "DNS_TUNNEL"}
 
     if scenario == "honeypot":
-        honeypot.log_alert("fake-ssh", "198.51.100.99", 51422, "SSH-2.0-OpenSSH_Probe")
+        honeypot.log_alert("fake-ssh", "198.51.100.99", 51422, "SSH-2.0-OpenSSH_Probe", simulated=True)
         return {"status": "ok", "simulated": "HONEYPOT_HIT"}
 
     raise HTTPException(status_code=400, detail="Unknown simulation scenario")
 
 @app.post("/api/allowlist")
-def add_allowlist(item: IpAction, x_sentinel_token: str | None = Header(default=None)):
-    verify_token(x_sentinel_token)
+def add_allowlist(
+    item: IpAction,
+    x_sentinel_token: str | None = Header(default=None),
+    sentinel_session: str | None = Cookie(default=None),
+):
+    verify_auth(x_sentinel_token, sentinel_session, require_csrf_for_cookie=True)
     try:
-        normalized = str(ipaddress.ip_address(item.ip.strip()))
+        updated = responder.update_allowlist_atomic({item.ip})
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid IPv4 or IPv6 address")
-    current = responder.load_allowlist()
-    current.add(normalized)
-    responder.save_allowlist(current)
-    return {"status": "ok", "allowlist": sorted(current)}
+    return {"status": "ok", "allowlist": sorted(updated)}
 
 @app.post("/api/block")
-def manual_block(item: IpAction, x_sentinel_token: str | None = Header(default=None)):
-    verify_token(x_sentinel_token)
-    try:
-        normalized = str(ipaddress.ip_address(item.ip.strip()))
-    except ValueError:
-        raise HTTPException(status_code=400, detail="Invalid IPv4 or IPv6 address")
+def manual_block(
+    item: IpAction,
+    x_sentinel_token: str | None = Header(default=None),
+    sentinel_session: str | None = Cookie(default=None),
+):
+    verify_auth(x_sentinel_token, sentinel_session, require_csrf_for_cookie=True)
     ttl = item.ttl_seconds if item.ttl_seconds is not None else BLOCK_TTL_SECONDS
     if ttl < 0:
         raise HTTPException(status_code=400, detail="ttl_seconds must be >= 0")
     res = responder.block_ip(
-        normalized,
+        item.ip,
         dry_run=not ACTIVE_BLOCK_MODE,
         allowlist=responder.load_allowlist(),
         ttl_seconds=ttl,
@@ -147,45 +267,74 @@ def manual_block(item: IpAction, x_sentinel_token: str | None = Header(default=N
     return {"status": "ok", "ip": res.ip, "action": res.action, "reason": res.reason, "expires_in": res.expires_in}
 
 @app.post("/api/unblock")
-def manual_unblock(item: IpAction, x_sentinel_token: str | None = Header(default=None)):
-    verify_token(x_sentinel_token)
-    try:
-        normalized = str(ipaddress.ip_address(item.ip.strip()))
-    except ValueError:
-        raise HTTPException(status_code=400, detail="Invalid IPv4 or IPv6 address")
-    res = responder.unblock_ip(normalized, dry_run=not ACTIVE_BLOCK_MODE)
-    if res.action == "UNAVAILABLE":
+def manual_unblock(
+    item: IpAction,
+    x_sentinel_token: str | None = Header(default=None),
+    sentinel_session: str | None = Cookie(default=None),
+):
+    verify_auth(x_sentinel_token, sentinel_session, require_csrf_for_cookie=True)
+    res = responder.unblock_ip(item.ip, dry_run=not ACTIVE_BLOCK_MODE)
+    if res.action in ("SKIPPED", "UNAVAILABLE"):
         raise HTTPException(status_code=400, detail=res.reason)
     return {"status": "ok", "ip": res.ip, "action": res.action, "reason": res.reason}
 
 @app.post("/api/alerts/clear")
-def clear_alerts(x_sentinel_token: str | None = Header(default=None)):
-    verify_token(x_sentinel_token)
-    if LOG_FILE.exists():
-        LOG_FILE.write_text("", encoding="utf-8")
+def clear_alerts(
+    x_sentinel_token: str | None = Header(default=None),
+    sentinel_session: str | None = Cookie(default=None),
+):
+    verify_auth(x_sentinel_token, sentinel_session, require_csrf_for_cookie=True)
+    with honeypot._LOG_LOCK:
+        if LOG_FILE.exists():
+            LOG_FILE.write_text("", encoding="utf-8")
     return {"status": "cleared"}
 
 @app.get("/api/pcap/{filename}")
-def download_pcap(filename: str, x_sentinel_token: str | None = Header(default=None)):
-    verify_token(x_sentinel_token)
+def download_pcap(
+    filename: str,
+    x_sentinel_token: str | None = Header(default=None),
+    sentinel_session: str | None = Cookie(default=None),
+):
+    verify_auth(x_sentinel_token, sentinel_session, require_csrf_for_cookie=False)
     evidence_root = detector.EVIDENCE_DIR.resolve()
     candidate = (evidence_root / filename).resolve()
     if candidate.parent != evidence_root or candidate.suffix.lower() != ".pcap":
         raise HTTPException(status_code=400, detail="Invalid PCAP filename")
-    if not candidate.exists():
+    try:
+        with candidate.open("rb"):
+            pass
+    except FileNotFoundError:
         raise HTTPException(status_code=404, detail="PCAP file not found")
+    except OSError:
+        raise HTTPException(status_code=400, detail="Unable to access PCAP file")
     return FileResponse(path=candidate, filename=candidate.name, media_type="application/vnd.tcpdump.pcap")
 
 @app.get("/api/report")
-def export_report(x_sentinel_token: str | None = Header(default=None)):
-    verify_token(x_sentinel_token)
-    alerts = read_alerts(limit=500)
+def export_report(
+    x_sentinel_token: str | None = Header(default=None),
+    sentinel_session: str | None = Cookie(default=None),
+):
+    verify_auth(x_sentinel_token, sentinel_session, require_csrf_for_cookie=False)
+    alerts, corrupted_lines = read_alerts(limit=500)
+    prod = [a for a in alerts if not a.get("simulated")]
+    sim = [a for a in alerts if a.get("simulated")]
     return JSONResponse(
-        content={"project": "SentinelNet v2.3.0", "alert_count": len(alerts), "incidents": alerts},
+        content={
+            "project": "SentinelNet v2.4.0",
+            "production_alert_count": len(prod),
+            "simulated_alert_count": len(sim),
+            "corrupted_lines": corrupted_lines,
+            "incidents": prod,
+            "simulations": sim,
+        },
         headers={"Content-Disposition": "attachment; filename=sentinelnet_incident_report.json"},
     )
 
 @app.get("/", response_class=HTMLResponse)
-def index():
+def index(sentinel_session: str | None = Cookie(default=None)):
+    with _RATE_LOCK:
+        csrf_token = _SESSIONS.get(sentinel_session or "")
+    if not csrf_token:
+        return HTMLResponse(content=LOGIN_PAGE_HTML, status_code=200)
     html = TEMPLATE_FILE.read_text(encoding="utf-8")
-    return html.replace("__SESSION_TOKEN__", SESSION_TOKEN)
+    return HTMLResponse(content=html.replace("__SESSION_TOKEN__", csrf_token), status_code=200)

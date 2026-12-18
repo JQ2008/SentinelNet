@@ -1,5 +1,3 @@
-from src import enrichment
-from src import correlator
 import json
 import logging
 import os
@@ -9,15 +7,19 @@ import threading
 from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from urllib.parse import parse_qsl, unquote_plus, urlencode
+from urllib.parse import parse_qsl, unquote_plus, urlencode, urlsplit, urlunsplit
+from src import correlator, enrichment
 
 HOST = "127.0.0.1"
 SSH_PORT = 2222
 HTTP_PORT = 8080
 TELNET_PORT = 2323
 LOG_RAW_CREDS = False
+REDACT_USERNAMES = False
+MAX_HTTP_BODY = 8192
 
 _CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_SENSITIVE_KEYS = ("pass", "pwd", "secret", "token", "key", "auth", "cred")
 
 SSH_BANNER = b"SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.6\r\n"
 HTTP_LOGIN_PAGE = (
@@ -45,12 +47,77 @@ HTTP_DENIED_PAGE = (
 LOG_FILE = Path("logs/alerts.jsonl")
 MAX_LOG_BYTES = 5 * 1024 * 1024
 CONN_SEMAPHORE = threading.Semaphore(25)
-
+_LOG_LOCK = threading.Lock()
+_LISTENERS_LOCK = threading.Lock()
+_LISTENER_SOCKETS: list[socket.socket] = []
 
 def sanitize_payload(text: object, max_len: int = 256) -> str:
     cleaned = _CTRL_CHARS_RE.sub("", str(text or ""))
     return cleaned[:max_len]
 
+def _is_sensitive_key(key: str) -> bool:
+    low = str(key or "").lower()
+    if any(tok in low for tok in _SENSITIVE_KEYS):
+        return True
+    if REDACT_USERNAMES and ("user" in low or "login" in low):
+        return True
+    return False
+
+def _redact_json_obj(obj: object) -> object:
+    if isinstance(obj, dict):
+        return {
+            str(k): ("[REDACTED]" if _is_sensitive_key(str(k)) else _redact_json_obj(v))
+            for k, v in obj.items()
+        }
+    if isinstance(obj, list):
+        return [_redact_json_obj(item) for item in obj]
+    return obj
+
+def sanitize_request_line(request_line: str, log_raw: bool = LOG_RAW_CREDS) -> str:
+    parts = request_line.split(" ")
+    if len(parts) < 2 or log_raw:
+        return sanitize_payload(request_line, max_len=160)
+    method, target = parts[0], parts[1]
+    proto = parts[2] if len(parts) > 2 else "HTTP/1.1"
+    parsed = urlsplit(target)
+    if parsed.query:
+        pairs = parse_qsl(parsed.query, keep_blank_values=True)
+        redacted_q = [(k, "[REDACTED]" if _is_sensitive_key(k) else v) for k, v in pairs]
+        clean_target = urlunsplit(("", "", parsed.path, unquote_plus(urlencode(redacted_q)), ""))
+    else:
+        clean_target = parsed.path
+    return sanitize_payload(f"{method} {clean_target} {proto}", max_len=160)
+
+def sanitize_http_body(body: str, content_type: str = "", log_raw: bool = LOG_RAW_CREDS) -> str:
+    """Recursively redacts form, JSON, and multipart secrets; never logs unrecognized bodies verbatim."""
+    raw = body.strip()
+    if not raw:
+        return ""
+    if log_raw:
+        return sanitize_payload(unquote_plus(raw))
+
+    ct = content_type.lower()
+    if "application/json" in ct or raw.startswith("{") or raw.startswith("["):
+        try:
+            parsed = json.loads(raw)
+            return sanitize_payload(json.dumps(_redact_json_obj(parsed), separators=(",", ":")))
+        except json.JSONDecodeError:
+            return "[REDACTED_MALFORMED_JSON]"
+
+    if "multipart/form-data" in ct:
+        fields = re.findall(r'name="([^"]+)"\r?\n\r?\n([^\r\n-]*)', body)
+        if not fields:
+            return "[REDACTED_MULTIPART_BODY]"
+        redacted = [(k, "[REDACTED]" if _is_sensitive_key(k) else v) for k, v in fields]
+        return sanitize_payload(unquote_plus(urlencode(redacted)))
+
+    if "application/x-www-form-urlencoded" in ct or ("=" in raw and "&" in raw) or "=" in raw:
+        pairs = parse_qsl(raw, keep_blank_values=True)
+        if pairs and all(k for k, _ in pairs):
+            redacted = [(k, "[REDACTED]" if _is_sensitive_key(k) else v) for k, v in pairs]
+            return sanitize_payload(unquote_plus(urlencode(redacted)))
+
+    return "[REDACTED_UNPARSED_BODY]"
 
 def _get_alert_logger() -> logging.Logger:
     LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -74,24 +141,7 @@ def _get_alert_logger() -> logging.Logger:
             pass
     return logger
 
-
-def sanitize_http_body(body: str, log_raw: bool = LOG_RAW_CREDS) -> str:
-    """Redacts sensitive form fields (passwords, tokens, secrets) unless raw logging is enabled."""
-    if log_raw:
-        return sanitize_payload(unquote_plus(body.strip()))
-    pairs = parse_qsl(body.strip(), keep_blank_values=True)
-    if not pairs:
-        return "[REDACTED_BODY]" if body.strip() else ""
-    redacted = []
-    for k, v in pairs:
-        if any(tok in k.lower() for tok in ("pass", "pwd", "secret", "token", "key")):
-            redacted.append((k, "[REDACTED]"))
-        else:
-            redacted.append((k, v))
-    return sanitize_payload(unquote_plus(urlencode(redacted)))
-
-
-def log_alert(service: str, client_ip: str, client_port: int, payload: str) -> None:
+def log_alert(service: str, client_ip: str, client_port: int, payload: str, simulated: bool = False) -> None:
     clean_service = sanitize_payload(service, max_len=32)
     clean_ip = sanitize_payload(client_ip, max_len=45)
     clean_payload = sanitize_payload(payload, max_len=256)
@@ -103,15 +153,48 @@ def log_alert(service: str, client_ip: str, client_port: int, payload: str) -> N
         "source_ip": clean_ip,
         "source_port": int(client_port),
         "payload": clean_payload,
+        "simulated": bool(simulated),
     })
     print(f"\033[91m[ALERT][{clean_service}]\033[0m Hit from {clean_ip}:{client_port} | Data: {clean_payload!r}")
-    logger = _get_alert_logger()
-    logger.info(json.dumps(alert))
-    chain = correlator.record_tactic(clean_ip, "HONEYPOT_HIT")
-    if chain:
-        print(f"\033[95m[CRITICAL][INTRUSION_CHAIN]\033[0m {clean_ip}: {chain['summary']}")
-        logger.info(json.dumps(chain))
+    with _LOG_LOCK:
+        logger = _get_alert_logger()
+        logger.info(json.dumps(alert))
+        if not simulated:
+            chain = correlator.record_tactic(clean_ip, "HONEYPOT_HIT", context=clean_service)
+            if chain:
+                print(f"\033[95m[CRITICAL][INTRUSION_CHAIN]\033[0m {clean_ip}: {chain['summary']}")
+                logger.info(json.dumps(chain))
 
+def _read_bounded_http_request(conn: socket.socket) -> tuple[str, dict[str, str], str]:
+    buf = bytearray()
+    while b"\r\n\r\n" not in buf and len(buf) < MAX_HTTP_BODY:
+        chunk = conn.recv(1024)
+        if not chunk:
+            break
+        buf.extend(chunk)
+    raw_bytes = bytes(buf)
+    header_blob, sep, body_bytes = raw_bytes.partition(b"\r\n\r\n")
+    header_lines = header_blob.decode("utf-8", errors="replace").splitlines()
+    request_line = header_lines[0] if header_lines else "<empty request>"
+    headers: dict[str, str] = {}
+    for line in header_lines[1:]:
+        if ":" in line:
+            k, v = line.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+
+    if sep and "content-length" in headers:
+        try:
+            target_len = min(MAX_HTTP_BODY, max(0, int(headers["content-length"])))
+        except ValueError:
+            target_len = 0
+        while len(body_bytes) < target_len:
+            chunk = conn.recv(min(1024, target_len - len(body_bytes)))
+            if not chunk:
+                break
+            body_bytes += chunk
+
+    body_text = body_bytes[:MAX_HTTP_BODY].decode("utf-8", errors="replace")
+    return request_line, headers, body_text
 
 def handle_ssh_client(conn: socket.socket, addr: tuple[str, int]) -> None:
     client_ip, client_port = addr
@@ -120,91 +203,112 @@ def handle_ssh_client(conn: socket.socket, addr: tuple[str, int]) -> None:
         conn.sendall(SSH_BANNER)
         raw_data = conn.recv(1024)
         payload = sanitize_payload(raw_data.decode("utf-8", errors="replace").strip()) or "<empty>"
-    except (socket.timeout, ConnectionResetError, BrokenPipeError):
+    except OSError:
         payload = "<no payload / timeout>"
     finally:
         conn.close()
     log_alert("fake-ssh", client_ip, client_port, payload)
-
 
 def handle_telnet_client(conn: socket.socket, addr: tuple[str, int], log_raw: bool = LOG_RAW_CREDS) -> None:
     client_ip, client_port = addr
     conn.settimeout(5.0)
     try:
         conn.sendall(b"Ubuntu 22.04.3 LTS\r\nlogin: ")
-        user = sanitize_payload(conn.recv(256).decode("utf-8", errors="replace").strip(), max_len=64)
+        raw_user = sanitize_payload(conn.recv(256).decode("utf-8", errors="replace").strip(), max_len=64)
+        user = "[REDACTED]" if (REDACT_USERNAMES and not log_raw) else raw_user
         conn.sendall(b"Password: ")
         pw = sanitize_payload(conn.recv(256).decode("utf-8", errors="replace").strip(), max_len=64)
         logged_pw = pw if log_raw else "[REDACTED]"
         payload = f"user={user!r}, pass={logged_pw!r}"
-    except (socket.timeout, ConnectionResetError, BrokenPipeError):
+    except OSError:
         payload = "<telnet probe / timeout>"
     finally:
         conn.close()
     log_alert("fake-telnet", client_ip, client_port, payload)
 
-
 def handle_http_client(conn: socket.socket, addr: tuple[str, int], log_raw: bool = LOG_RAW_CREDS) -> None:
     client_ip, client_port = addr
     conn.settimeout(5.0)
     try:
-        raw_req = conn.recv(4096).decode("utf-8", errors="replace")
-        lines = raw_req.splitlines()
-        request_line = sanitize_payload(lines[0], max_len=160) if lines else "<empty request>"
-        if request_line.startswith("POST "):
-            body = raw_req.split("\r\n\r\n", 1)[1] if "\r\n\r\n" in raw_req else ""
-            safe_body = sanitize_http_body(body, log_raw=log_raw)
-            payload = f"{request_line} | creds={safe_body}"
+        raw_line, headers, body = _read_bounded_http_request(conn)
+        clean_line = sanitize_request_line(raw_line, log_raw=log_raw)
+        if raw_line.upper().startswith("POST "):
+            safe_body = sanitize_http_body(body, content_type=headers.get("content-type", ""), log_raw=log_raw)
+            payload = f"{clean_line} | creds={safe_body}"
             conn.sendall(HTTP_DENIED_PAGE)
         else:
-            payload = request_line
+            payload = clean_line
             conn.sendall(HTTP_LOGIN_PAGE)
-    except (socket.timeout, ConnectionResetError, BrokenPipeError):
+    except OSError:
         payload = "<http probe / timeout>"
     finally:
         conn.close()
     log_alert("fake-http-admin", client_ip, client_port, payload)
 
+def _serve_tcp(host: str, port: int, handler, label: str, stop_event: threading.Event | None = None) -> None:
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server.settimeout(1.0)
+    server.bind((host, port))
+    server.listen(15)
+    with _LISTENERS_LOCK:
+        _LISTENER_SOCKETS.append(server)
+    print(f"[*] SentinelNet {label} listening on {host}:{port}...")
 
-def _serve_tcp(host: str, port: int, handler, label: str) -> None:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
-        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        server.bind((host, port))
-        server.listen(15)
-        print(f"[*] SentinelNet {label} listening on {host}:{port}...")
+    def _guarded(c, a):
+        try:
+            handler(c, a)
+        finally:
+            CONN_SEMAPHORE.release()
 
-        def _guarded(c, a):
+    try:
+        while stop_event is None or not stop_event.is_set():
             try:
-                handler(c, a)
-            finally:
-                CONN_SEMAPHORE.release()
-
-        while True:
-            conn, addr = server.accept()
+                conn, addr = server.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
             if not CONN_SEMAPHORE.acquire(blocking=False):
                 conn.close()
                 continue
             threading.Thread(target=_guarded, args=(conn, addr), daemon=True).start()
+    finally:
+        with _LISTENERS_LOCK:
+            if server in _LISTENER_SOCKETS:
+                _LISTENER_SOCKETS.remove(server)
+        try:
+            server.close()
+        except OSError:
+            pass
 
-
-def start_honeypot(host: str = HOST, port: int = SSH_PORT) -> None:
-    _serve_tcp(host, port, handle_ssh_client, "SSH-Banner Emulator")
-
+def start_honeypot(host: str = HOST, port: int = SSH_PORT, stop_event: threading.Event | None = None) -> None:
+    _serve_tcp(host, port, handle_ssh_client, "SSH-Banner Emulator", stop_event=stop_event)
 
 def start_all_honeypots(
     host: str = HOST,
     ssh_port: int = SSH_PORT,
     http_port: int = HTTP_PORT,
     telnet_port: int = TELNET_PORT,
-) -> None:
-    threading.Thread(target=_serve_tcp, args=(host, ssh_port, handle_ssh_client, "SSH-Banner Emulator"), daemon=True).start()
-    threading.Thread(target=_serve_tcp, args=(host, http_port, handle_http_client, "HTTP-Login Emulator"), daemon=True).start()
-    threading.Thread(target=_serve_tcp, args=(host, telnet_port, handle_telnet_client, "Telnet-Prompt Emulator"), daemon=True).start()
+    stop_event: threading.Event | None = None,
+) -> list[threading.Thread]:
+    specs = [
+        (ssh_port, handle_ssh_client, "SSH-Banner Emulator"),
+        (http_port, handle_http_client, "HTTP-Login Emulator"),
+        (telnet_port, handle_telnet_client, "Telnet-Prompt Emulator"),
+    ]
+    threads = []
+    for p, fn, lbl in specs:
+        t = threading.Thread(target=_serve_tcp, args=(host, p, fn, lbl, stop_event), daemon=True)
+        t.start()
+        threads.append(t)
+    return threads
 
-
-if __name__ == "__main__":
-    try:
-        start_all_honeypots()
-        threading.Event().wait()
-    except KeyboardInterrupt:
-        print("\n[*] Honeypots stopped.")
+def stop_all_honeypots() -> None:
+    with _LISTENERS_LOCK:
+        sockets = list(_LISTENER_SOCKETS)
+    for sock in sockets:
+        try:
+            sock.close()
+        except OSError:
+            pass

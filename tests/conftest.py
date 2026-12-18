@@ -6,6 +6,8 @@ try:
 except ImportError:
     HAS_SCAPY = False
 
+def pytest_configure(config):
+    config.addinivalue_line("markers", "scapy: tests that require scapy packet synthesis")
 
 def pytest_collection_modifyitems(config, items):
     if HAS_SCAPY:
@@ -15,10 +17,12 @@ def pytest_collection_modifyitems(config, items):
         if "scapy" in item.keywords:
             item.add_marker(skip_scapy)
 
-
-def pytest_configure(config):
-    config.addinivalue_line("markers", "scapy: tests that require scapy packet synthesis")
-
-
-def pytest_configure(config):
-    config.addinivalue_line("markers", "scapy: tests that require scapy packet synthesis")
+@pytest.fixture(autouse=True)
+def default_mock_firewall_backend(monkeypatch):
+    """Ensures unit tests pass in minimal containers without ufw/iptables installed."""
+    from src import responder
+    monkeypatch.setattr(responder, "resolve_firewall_backend", lambda sys_name=None: (
+        ("netsh", "Windows Firewall (netsh)")
+        if (sys_name or "").lower() == "windows"
+        else ("ufw", "UFW")
+    ))

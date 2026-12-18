@@ -1,21 +1,22 @@
-from src import enrichment
-from src import correlator
+import hashlib
 import json
 import logging
 import math
 import os
 import re
 import secrets
+import threading
 import time
 from collections import Counter, OrderedDict, defaultdict, deque
 from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+from src import correlator, enrichment
 
 try:
-    from scapy.all import sniff, wrpcap, IP, TCP, ARP, DNS, DNSQR
+    from scapy.all import get_if_list, sniff, wrpcap, ARP, DNS, DNSQR, IP, IPv6, TCP
 except ImportError:
-    sniff = wrpcap = IP = TCP = ARP = DNS = DNSQR = None
+    get_if_list = sniff = wrpcap = ARP = DNS = DNSQR = IP = IPv6 = TCP = None
 
 LOG_FILE = Path("logs/alerts.jsonl")
 EVIDENCE_DIR = Path("logs/evidence")
@@ -27,19 +28,47 @@ DNS_ENTROPY_LIMIT = 3.7
 MAX_PCAP_FILES = 100
 MAX_PCAP_BYTES = 50 * 1024 * 1024
 MAX_TRACKED_IPS = 5000
+MAX_EVENTS_PER_IP = 128
+EVIDENCE_PACKET_WINDOW = 60
 
 _CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_STATE_LOCK = threading.Lock()
+_EVIDENCE_LOCK = threading.Lock()
 
 port_history: dict[str, deque[tuple[float, int]]] = defaultdict(deque)
 last_alerted: OrderedDict[tuple[str, str], float] = OrderedDict()
-arp_table: dict[str, str] = {}
+# Maps ip -> {"mac": str, "status": "OBSERVED" | "TRUSTED" | "SPOOF_SUSPECT"}
+arp_table: dict[str, dict[str, str]] = {}
 packet_ring_buffer: deque = deque(maxlen=500)
-
+SNIFFER_STATUS: dict[str, str] = {"state": "STOPPED", "detail": ""}
 
 def sanitize_untrusted(text: object, max_len: int = 256) -> str:
     cleaned = _CTRL_CHARS_RE.sub("", str(text or ""))
     return cleaned[:max_len]
 
+def reset_port_history(ip_str: str | None = None) -> None:
+    with _STATE_LOCK:
+        if ip_str:
+            port_history.pop(ip_str, None)
+            last_alerted.pop(("PORT_SCAN", ip_str), None)
+        else:
+            port_history.clear()
+            last_alerted.clear()
+
+def clear_cooldown(alert_type: str, ip_str: str) -> None:
+    with _STATE_LOCK:
+        last_alerted.pop((alert_type, ip_str), None)
+
+def seed_trusted_arp(ip_str: str, mac_str: str) -> None:
+    with _STATE_LOCK:
+        arp_table[sanitize_untrusted(ip_str, 45)] = {
+            "mac": sanitize_untrusted(mac_str, 32).lower(),
+            "status": "TRUSTED",
+        }
+
+def get_arp_snapshot() -> dict[str, dict[str, str]]:
+    with _STATE_LOCK:
+        return {ip: dict(meta) for ip, meta in arp_table.items()}
 
 def _get_alert_logger() -> logging.Logger:
     LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -63,20 +92,20 @@ def _get_alert_logger() -> logging.Logger:
             pass
     return logger
 
-
 def should_alert(alert_type: str, src_ip: str, now: float | None = None) -> bool:
+    """Thread-safe rate limiter for (alert_type, src_ip) pairs with bounded LRU tracking."""
     ts = time.monotonic() if now is None else now
     key = (alert_type, src_ip)
-    prev = last_alerted.get(key)
-    if prev is not None and (ts - prev) <= COOLDOWN_SECONDS:
-        return False
-    if key in last_alerted:
-        last_alerted.move_to_end(key)
-    last_alerted[key] = ts
-    while len(last_alerted) > MAX_TRACKED_IPS:
-        last_alerted.popitem(last=False)
+    with _STATE_LOCK:
+        prev = last_alerted.get(key)
+        if prev is not None and (ts - prev) <= COOLDOWN_SECONDS:
+            return False
+        if key in last_alerted:
+            last_alerted.move_to_end(key)
+        last_alerted[key] = ts
+        while len(last_alerted) > MAX_TRACKED_IPS:
+            last_alerted.popitem(last=False)
     return True
-
 
 def shannon_entropy(text: str) -> float:
     if not text:
@@ -85,19 +114,29 @@ def shannon_entropy(text: str) -> float:
     length = len(text)
     return -sum((count / length) * math.log2(count / length) for count in counts.values())
 
+def _extract_ip_endpoints(pkt) -> tuple[str | None, str | None]:
+    if IP is not None and pkt.haslayer(IP):
+        return str(pkt[IP].src), str(pkt[IP].dst)
+    if IPv6 is not None and pkt.haslayer(IPv6):
+        return str(pkt[IPv6].src), str(pkt[IPv6].dst)
+    return None, None
 
 def _packet_matches_ip(pkt, target_ip: str) -> bool:
-    if IP is not None and pkt.haslayer(IP) and (pkt[IP].src == target_ip or pkt[IP].dst == target_ip):
+    src, dst = _extract_ip_endpoints(pkt)
+    if src == target_ip or dst == target_ip:
         return True
-    if ARP is not None and pkt.haslayer(ARP) and (pkt[ARP].psrc == target_ip or pkt[ARP].pdst == target_ip):
+    if ARP is not None and pkt.haslayer(ARP) and (str(pkt[ARP].psrc) == target_ip or str(pkt[ARP].pdst) == target_ip):
         return True
     return False
-
 
 def enforce_pcap_limits() -> None:
     if not EVIDENCE_DIR.exists():
         return
-    existing = sorted(EVIDENCE_DIR.glob("*.pcap"), key=lambda p: p.stat().st_mtime)
+    # Only rotate SentinelNet-managed PCAP files (stamped YYYYMMDDTHHMMSS_...)
+    existing = sorted(
+        [p for p in EVIDENCE_DIR.glob("20*.pcap") if p.is_file()],
+        key=lambda p: p.stat().st_mtime,
+    )
     while len(existing) > MAX_PCAP_FILES:
         oldest = existing.pop(0)
         oldest.unlink(missing_ok=True)
@@ -111,23 +150,57 @@ def enforce_pcap_limits() -> None:
         except OSError:
             continue
 
+def _record_evidence_manifest(pcap_path: Path, alert_type: str, src_ip: str, pkt_count: int) -> None:
+    try:
+        digest = hashlib.sha256(pcap_path.read_bytes()).hexdigest()
+        manifest = EVIDENCE_DIR / "manifest.jsonl"
+        entry = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "filename": pcap_path.name,
+            "sha256": digest,
+            "alert_type": alert_type,
+            "source_ip": src_ip,
+            "packet_count": pkt_count,
+        }
+        with manifest.open("a", encoding="utf-8") as mf:
+            mf.write(json.dumps(entry) + "\n")
+        os.chmod(manifest, 0o600)
+    except OSError:
+        pass
 
 def save_pcap_evidence(alert_type: str, src_ip: str) -> str | None:
-    if not packet_ring_buffer or wrpcap is None:
+    if wrpcap is None:
         return None
-    relevant_pkts = [pkt for pkt in packet_ring_buffer if _packet_matches_ip(pkt, src_ip)]
+    with _STATE_LOCK:
+        if not packet_ring_buffer:
+            return None
+        snapshot = list(packet_ring_buffer)[-EVIDENCE_PACKET_WINDOW:]
+
+    relevant_pkts = [pkt for pkt in snapshot if _packet_matches_ip(pkt, src_ip)]
     if not relevant_pkts:
         return None
 
-    EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
-    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
-    nonce = secrets.token_hex(3)
-    safe_ip = re.sub(r"[^0-9A-Za-z_-]", "-", src_ip)[:48]
-    pcap_path = EVIDENCE_DIR / f"{ts}_{nonce}_{alert_type.lower()}_{safe_ip}.pcap"
-    wrpcap(str(pcap_path), relevant_pkts)
-    enforce_pcap_limits()
-    return str(pcap_path)
-
+    with _EVIDENCE_LOCK:
+        try:
+            EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
+            try:
+                os.chmod(EVIDENCE_DIR, 0o700)
+            except OSError:
+                pass
+            ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
+            nonce = secrets.token_hex(3)
+            safe_ip = re.sub(r"[^0-9A-Za-z_-]", "-", src_ip)[:48]
+            pcap_path = EVIDENCE_DIR / f"{ts}_{nonce}_{alert_type.lower()}_{safe_ip}.pcap"
+            wrpcap(str(pcap_path), relevant_pkts)
+            try:
+                os.chmod(pcap_path, 0o600)
+            except OSError:
+                pass
+            _record_evidence_manifest(pcap_path, alert_type, src_ip, len(relevant_pkts))
+            enforce_pcap_limits()
+            return str(pcap_path)
+        except OSError:
+            return None
 
 def write_alert(alert: dict) -> None:
     enrichment.enrich_alert(alert)
@@ -136,13 +209,17 @@ def write_alert(alert: dict) -> None:
         alert["pcap_evidence"] = pcap_file
     logger = _get_alert_logger()
     logger.info(json.dumps(alert))
-    chain = correlator.record_tactic(alert.get("source_ip", ""), alert.get("type", ""))
-    if chain:
-        print(f"\033[95m[CRITICAL][INTRUSION_CHAIN]\033[0m {chain['source_ip']}: {chain['summary']}")
-        logger.info(json.dumps(chain))
+    if not alert.get("simulated"):
+        chain = correlator.record_tactic(
+            alert.get("source_ip", ""),
+            alert.get("type", ""),
+            context=str(alert.get("service", "")),
+        )
+        if chain:
+            print(f"\033[95m[CRITICAL][INTRUSION_CHAIN]\033[0m {chain['source_ip']}: {chain['summary']}")
+            logger.info(json.dumps(chain))
 
-
-def log_scan_alert(src_ip: str, ports_hit: list[int]) -> None:
+def log_scan_alert(src_ip: str, ports_hit: list[int], simulated: bool = False) -> None:
     clean_ip = sanitize_untrusted(src_ip, max_len=45)
     alert = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -152,12 +229,12 @@ def log_scan_alert(src_ip: str, ports_hit: list[int]) -> None:
         "source_ip": clean_ip,
         "unique_ports_count": len(ports_hit),
         "sample_ports": sorted(ports_hit)[:15],
+        "simulated": bool(simulated),
     }
     print(f"\033[91m[ALERT][PORT_SCAN]\033[0m {clean_ip} probed {len(ports_hit)} ports")
     write_alert(alert)
 
-
-def log_arp_alert(claimed_ip: str, original_mac: str, new_mac: str) -> None:
+def log_arp_alert(claimed_ip: str, original_mac: str, new_mac: str, simulated: bool = False) -> None:
     clean_ip = sanitize_untrusted(claimed_ip, max_len=45)
     clean_orig = sanitize_untrusted(original_mac, max_len=32)
     clean_new = sanitize_untrusted(new_mac, max_len=32)
@@ -171,12 +248,12 @@ def log_arp_alert(claimed_ip: str, original_mac: str, new_mac: str) -> None:
         "original_mac": clean_orig,
         "spoofed_mac": clean_new,
         "auto_block": False,
+        "simulated": bool(simulated),
     }
-    print(f"\033[91m[ALERT][ARP_SPOOF]\033[0m IP {clean_ip} MAC changed: {clean_orig} -> {clean_new}")
+    print(f"\033[91m[ALERT][ARP_SPOOF]\033[0m IP {clean_ip} MAC conflict: pinned {clean_orig} vs {clean_new}")
     write_alert(alert)
 
-
-def log_dns_alert(src_ip: str, qname: str, entropy: float, suspicious_label: str = "") -> None:
+def log_dns_alert(src_ip: str, qname: str, entropy: float, suspicious_label: str = "", simulated: bool = False) -> None:
     clean_ip = sanitize_untrusted(src_ip, max_len=45)
     clean_qname = sanitize_untrusted(qname, max_len=253)
     clean_label = sanitize_untrusted(suspicious_label, max_len=63)
@@ -189,35 +266,42 @@ def log_dns_alert(src_ip: str, qname: str, entropy: float, suspicious_label: str
         "query": clean_qname,
         "suspicious_label": clean_label,
         "entropy": round(entropy, 3),
+        "simulated": bool(simulated),
     }
     print(f"\033[91m[ALERT][DNS_TUNNEL]\033[0m {clean_ip} high-entropy label ({entropy:.2f} bits): {clean_qname[:45]}...")
     write_alert(alert)
 
-
-def handle_arp(pkt) -> None:
+def handle_arp(pkt, simulated: bool = False) -> None:
     arp = pkt[ARP]
-    if arp.op != 2 or not arp.psrc or not arp.hwsrc:
+    if arp.op not in (1, 2) or not arp.psrc or not arp.hwsrc:
         return
 
     src_ip = sanitize_untrusted(arp.psrc, max_len=45)
     src_mac = sanitize_untrusted(arp.hwsrc, max_len=32).lower()
-    now = time.monotonic()
-
-    if src_ip not in arp_table:
-        if len(arp_table) >= MAX_TRACKED_IPS:
-            arp_table.pop(next(iter(arp_table)))
-        arp_table[src_ip] = src_mac
+    if src_ip in ("0.0.0.0", "255.255.255.255") or src_mac in ("00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff"):
         return
 
-    known_mac = arp_table[src_ip]
-    if known_mac != src_mac:
-        arp_table[src_ip] = src_mac
-        if should_alert("ARP_SPOOF", src_ip, now):
-            log_arp_alert(src_ip, known_mac, src_mac)
+    now = time.monotonic()
+    with _STATE_LOCK:
+        entry = arp_table.get(src_ip)
+        if entry is None:
+            if len(arp_table) >= MAX_TRACKED_IPS:
+                arp_table.pop(next(iter(arp_table)))
+            arp_table[src_ip] = {"mac": src_mac, "status": "OBSERVED"}
+            return
+        known_mac = entry["mac"]
+        if known_mac == src_mac:
+            return
+        # Pin the original/trusted MAC rather than letting an attacker poison the baseline
+        if entry.get("status") != "TRUSTED":
+            entry["status"] = "SPOOF_SUSPECT"
 
+    if should_alert("ARP_SPOOF", src_ip, now):
+        log_arp_alert(src_ip, known_mac, src_mac, simulated=simulated)
 
-def handle_dns(pkt) -> None:
-    if not (pkt.haslayer(IP) and pkt.haslayer(DNS) and pkt.haslayer(DNSQR)):
+def handle_dns(pkt, simulated: bool = False) -> None:
+    src_ip, _ = _extract_ip_endpoints(pkt)
+    if not src_ip or not (pkt.haslayer(DNS) and pkt.haslayer(DNSQR)):
         return
     dns = pkt[DNS]
     if dns.qr != 0:
@@ -241,51 +325,74 @@ def handle_dns(pkt) -> None:
                 flagged_label = label
 
     if flagged_label and max_entropy >= DNS_ENTROPY_LIMIT:
-        src_ip = pkt[IP].src
         now = time.monotonic()
         if should_alert("DNS_TUNNEL", src_ip, now):
-            log_dns_alert(src_ip, qname, max_entropy, flagged_label)
+            log_dns_alert(src_ip, qname, max_entropy, flagged_label, simulated=simulated)
 
-
-def analyze_packet(pkt) -> None:
-    packet_ring_buffer.append(pkt)
+def analyze_packet(pkt, simulated: bool = False) -> None:
+    with _STATE_LOCK:
+        packet_ring_buffer.append(pkt)
 
     if ARP is not None and pkt.haslayer(ARP):
-        handle_arp(pkt)
+        handle_arp(pkt, simulated=simulated)
         return
 
     if DNS is not None and pkt.haslayer(DNS):
-        handle_dns(pkt)
+        handle_dns(pkt, simulated=simulated)
         return
 
-    if IP is None or TCP is None or not (pkt.haslayer(IP) and pkt.haslayer(TCP)):
+    src_ip, _ = _extract_ip_endpoints(pkt)
+    if not src_ip or TCP is None or not pkt.haslayer(TCP):
         return
 
     tcp = pkt[TCP]
     if tcp.flags != "S":
         return
 
-    src_ip = pkt[IP].src
     dst_port = int(tcp.dport)
     now = time.monotonic()
 
-    if src_ip not in port_history and len(port_history) >= MAX_TRACKED_IPS:
-        port_history.pop(next(iter(port_history)))
-    history = port_history[src_ip]
-    history.append((now, dst_port))
+    with _STATE_LOCK:
+        if src_ip not in port_history and len(port_history) >= MAX_TRACKED_IPS:
+            port_history.pop(next(iter(port_history)))
+        history = port_history[src_ip]
+        history.append((now, dst_port))
+        while len(history) > MAX_EVENTS_PER_IP:
+            history.popleft()
+        while history and (now - history[0][0]) > WINDOW_SECONDS:
+            history.popleft()
+        unique_ports = {port for _, port in history}
 
-    while history and (now - history[0][0]) > WINDOW_SECONDS:
-        history.popleft()
-
-    unique_ports = {port for _, port in history}
     if len(unique_ports) >= SCAN_THRESHOLD:
         if should_alert("PORT_SCAN", src_ip, now):
-            log_scan_alert(src_ip, list(unique_ports))
+            log_scan_alert(src_ip, list(unique_ports), simulated=simulated)
 
-
-def start_sniffer(iface: str | None = None) -> None:
+def start_sniffer(iface: str | list[str] | None = None, stop_event: threading.Event | None = None) -> None:
     if sniff is None:
+        SNIFFER_STATUS["state"] = "UNAVAILABLE"
+        SNIFFER_STATUS["detail"] = "Scapy not installed"
         raise RuntimeError("Scapy is not installed; live packet capture is unavailable.")
-    target = iface or "all interfaces"
-    print(f"[*] SentinelNet Packet Detector (TCP + ARP + DNS) listening on {target}...")
-    sniff(iface=iface, filter="tcp or arp or udp port 53", prn=analyze_packet, store=False)
+
+    target = iface
+    if target is None and get_if_list is not None:
+        try:
+            target = get_if_list()
+        except Exception:
+            target = None
+
+    SNIFFER_STATUS["state"] = "RUNNING"
+    SNIFFER_STATUS["detail"] = str(target or "default")
+    print(f"[*] SentinelNet Packet Detector (TCP + ARP + DNS) listening on {SNIFFER_STATUS['detail']}...")
+    try:
+        sniff(
+            iface=target,
+            filter="tcp or arp or udp port 53",
+            prn=analyze_packet,
+            store=False,
+            stop_filter=(lambda _: stop_event.is_set()) if stop_event is not None else None,
+        )
+        SNIFFER_STATUS["state"] = "STOPPED"
+    except Exception as exc:
+        SNIFFER_STATUS["state"] = "ERROR"
+        SNIFFER_STATUS["detail"] = str(exc)
+        raise
