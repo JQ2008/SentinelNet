@@ -151,7 +151,7 @@ def export_report(
     verify_token(x_sentinel_token, token)
     alerts = read_alerts(limit=500)
     return JSONResponse(
-        content={"project": "SentinelNet v2.0", "alert_count": len(alerts), "incidents": alerts},
+        content={"project": "SentinelNet v2.1.0", "alert_count": len(alerts), "incidents": alerts},
         headers={"Content-Disposition": "attachment; filename=sentinelnet_incident_report.json"},
     )
 
