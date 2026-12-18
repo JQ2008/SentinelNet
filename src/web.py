@@ -19,6 +19,8 @@ except ImportError:
 from src import __version__, detector, honeypot, responder
 
 LOG_FILE = Path("logs/alerts.jsonl")
+ADMIN_AUDIT_FILE = Path("logs/admin_audit.jsonl")
+TRUSTED_PROXIES = {"127.0.0.1", "::1"}
 TEMPLATE_FILE = Path(__file__).parent / "dashboard.html"
 SESSION_TOKEN = secrets.token_urlsafe(24)
 ACTIVE_BLOCK_MODE = False
@@ -165,6 +167,26 @@ def list_pcaps() -> list[dict]:
             continue
     return entries
 
+def _record_admin_audit(action: str, client_ip: str = "local", target: str = "", outcome: str = "ok") -> None:
+    try:
+        ADMIN_AUDIT_FILE.parent.mkdir(parents=True, exist_ok=True)
+        entry = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "action": action,
+            "client_ip": str(client_ip)[:64],
+            "target": str(target)[:128],
+            "outcome": str(outcome)[:64],
+        }
+        with ADMIN_AUDIT_FILE.open("a", encoding="utf-8") as af:
+            af.write(json.dumps(entry) + "\n")
+        try:
+            import os
+            os.chmod(ADMIN_AUDIT_FILE, 0o600)
+        except OSError:
+            pass
+    except OSError:
+        pass
+
 @app.post("/api/login")
 def login(payload: LoginRequest, request: Request, response: Response):
     client_ip = request.client.host if request.client else "unknown"
@@ -186,7 +208,8 @@ def login(payload: LoginRequest, request: Request, response: Response):
             _SESSIONS.popitem(last=False)
         _SESSIONS[session_id] = {"csrf": csrf_token, "expires_mono": now + SESSION_TTL_SECONDS}
 
-    is_https = request.url.scheme == "https" or request.headers.get("x-forwarded-proto", "").lower() == "https"
+    trusted_proxy = client_ip in TRUSTED_PROXIES
+    is_https = request.url.scheme == "https" or (trusted_proxy and request.headers.get("x-forwarded-proto", "").lower() == "https")
     response.set_cookie(
         key="sentinel_session",
         value=session_id,
@@ -196,6 +219,7 @@ def login(payload: LoginRequest, request: Request, response: Response):
         max_age=int(SESSION_TTL_SECONDS),
         path="/",
     )
+    _record_admin_audit("LOGIN", client_ip=client_ip, outcome="authenticated")
     return {"status": "authenticated"}
 
 @app.post("/api/logout")
@@ -205,6 +229,7 @@ def logout(response: Response, x_sentinel_token: str | None = Header(default=Non
         with _RATE_LOCK:
             _SESSIONS.pop(sentinel_session, None)
     response.delete_cookie("sentinel_session", path="/")
+    _record_admin_audit("LOGOUT", outcome="logged_out")
     return {"status": "logged_out"}
 
 @app.get("/api/alerts")
@@ -244,6 +269,7 @@ def get_alerts(
             for ip, meta in sorted(detector.get_arp_snapshot().items())
         ],
         "pcaps": list_pcaps(),
+        "evidence_health": detector.get_evidence_health(),
         "alerts": filtered[:40],
     }
 
@@ -276,6 +302,7 @@ def add_allowlist(item: IpAction, x_sentinel_token: str | None = Header(default=
         updated = responder.update_allowlist_atomic({item.ip})
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid IPv4 or IPv6 address")
+    _record_admin_audit("ALLOWLIST_ADD", target=item.ip, outcome="ok")
     return {"status": "ok", "allowlist": sorted(updated)}
 
 @app.post("/api/block")
@@ -287,6 +314,7 @@ def manual_block(item: IpAction, x_sentinel_token: str | None = Header(default=N
     res = responder.block_ip(item.ip, dry_run=not ACTIVE_BLOCK_MODE, allowlist=responder.load_allowlist(), ttl_seconds=ttl)
     if res.action in ("SKIPPED", "UNAVAILABLE"):
         raise HTTPException(status_code=400, detail=res.reason)
+    _record_admin_audit("MANUAL_BLOCK", target=res.ip, outcome=res.action)
     return {"status": "ok", "ip": res.ip, "action": res.action, "reason": res.reason, "expires_in": res.expires_in}
 
 @app.post("/api/unblock")
@@ -295,6 +323,7 @@ def manual_unblock(item: IpAction, x_sentinel_token: str | None = Header(default
     res = responder.unblock_ip(item.ip, dry_run=not ACTIVE_BLOCK_MODE)
     if res.action in ("SKIPPED", "UNAVAILABLE"):
         raise HTTPException(status_code=400, detail=res.reason)
+    _record_admin_audit("MANUAL_UNBLOCK", target=res.ip, outcome=res.action)
     return {"status": "ok", "ip": res.ip, "action": res.action, "reason": res.reason}
 
 @app.post("/api/alerts/clear")
@@ -305,7 +334,13 @@ def clear_alerts(x_sentinel_token: str | None = Header(default=None), sentinel_s
             rotated.unlink(missing_ok=True)
         if LOG_FILE.exists():
             LOG_FILE.write_text("", encoding="utf-8")
+    _record_admin_audit("ALERTS_CLEAR", outcome="cleared")
     return {"status": "cleared"}
+
+@app.get("/api/evidence/health")
+def evidence_health(x_sentinel_token: str | None = Header(default=None), sentinel_session: str | None = Cookie(default=None)):
+    verify_auth(x_sentinel_token, sentinel_session, require_csrf_for_cookie=False)
+    return detector.get_evidence_health()
 
 @app.get("/api/pcap/{filename}")
 def download_pcap(filename: str, x_sentinel_token: str | None = Header(default=None), sentinel_session: str | None = Cookie(default=None)):

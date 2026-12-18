@@ -179,26 +179,26 @@ def enforce_pcap_limits() -> None:
         [(p.stat().st_mtime, p.stat().st_size, p) for p in EVIDENCE_DIR.glob("20*.pcap") if p.exists()],
         key=lambda t: t[0],
     )
-    pruned: list[str] = []
+    to_remove: list[Path] = []
     while len(items) > MAX_PCAP_FILES:
         _, _, oldest = items.pop(0)
-        oldest.unlink(missing_ok=True)
-        pruned.append(oldest.name)
+        to_remove.append(oldest)
     total_bytes = sum(sz for _, sz, _ in items)
     while items and total_bytes > MAX_PCAP_BYTES:
         _, sz, oldest = items.pop(0)
-        oldest.unlink(missing_ok=True)
+        to_remove.append(oldest)
         total_bytes -= sz
-        pruned.append(oldest.name)
-    if pruned:
+    if to_remove:
         try:
             _append_manifest_record({
                 "timestamp": datetime.now(timezone.utc).isoformat(),
                 "event": "PRUNE_CHECKPOINT",
-                "pruned_files": sorted(pruned),
+                "pruned_files": sorted(p.name for p in to_remove),
             })
         except (OSError, json.JSONDecodeError):
-            pass
+            return
+        for oldest in to_remove:
+            oldest.unlink(missing_ok=True)
 
 def _get_manifest_key(target_dir: Path | None = None) -> bytes:
     key_file = _manifest_key_path(target_dir)
@@ -253,6 +253,23 @@ def verify_evidence_manifest(evidence_dir: Path | None = None) -> tuple[bool, st
         return True, "verified"
     except Exception as exc:
         return False, f"Manifest verification error: {exc}"
+
+def get_evidence_health(evidence_dir: Path | None = None) -> dict:
+    target_dir = evidence_dir or EVIDENCE_DIR
+    manifest = target_dir / "manifest.jsonl"
+    if not manifest.exists():
+        return {"status": "EMPTY", "verified": True, "detail": "No manifest recorded yet", "record_count": 0}
+    try:
+        lines = [ln for ln in manifest.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    except OSError as exc:
+        return {"status": "FAILED", "verified": False, "detail": f"Manifest unreadable: {exc}", "record_count": 0}
+    ok, msg = verify_evidence_manifest(target_dir)
+    return {
+        "status": "VERIFIED" if ok else "FAILED",
+        "verified": ok,
+        "detail": msg,
+        "record_count": len(lines),
+    }
 
 def save_pcap_evidence(alert_type: str, src_ip: str) -> str | None:
     if wrpcap is None:
@@ -446,8 +463,9 @@ def handle_dns(pkt, simulated: bool = False) -> None:
             log_dns_alert(src_ip, qname, max_entropy, flagged_label, simulated=simulated)
 
 def analyze_packet(pkt, simulated: bool = False) -> None:
+    buffered = _minimize_packet_for_evidence(pkt)
     with _STATE_LOCK:
-        packet_ring_buffer.append(pkt)
+        packet_ring_buffer.append(buffered)
 
     if ARP is not None and pkt.haslayer(ARP):
         handle_arp(pkt, simulated=simulated)

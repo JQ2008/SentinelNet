@@ -678,3 +678,41 @@ def test_threat_intel_aggregates_highest_confidence_and_enforces_size_limit(tmp_
     monkeypatch.setattr(enrichment, "MAX_INTEL_FILE_BYTES", 32)
     enrichment.reset_intel_cache()
     assert enrichment.lookup_ip_matches("93.184.216.44", path=feed) == []
+
+@pytest.mark.scapy
+def test_ring_buffer_minimizes_packets_in_memory_and_reports_evidence_health(tmp_path, monkeypatch):
+    from scapy.all import Raw
+    evidence_dir = tmp_path / "evidence"
+    monkeypatch.setattr(detector, "EVIDENCE_DIR", evidence_dir)
+    detector.packet_ring_buffer.clear()
+
+    assert detector.get_evidence_health(evidence_dir)["status"] == "EMPTY"
+
+    pkt = IP(src="93.184.216.175", dst="10.0.0.1") / TCP(dport=80, flags="PA") / Raw(load=b"Authorization: Bearer InMemorySecret99")
+    detector.analyze_packet(pkt)
+    assert len(detector.packet_ring_buffer) == 1
+    assert b"InMemorySecret99" not in bytes(detector.packet_ring_buffer[0])
+
+    detector.save_pcap_evidence("PORT_SCAN", "93.184.216.175")
+    health = detector.get_evidence_health(evidence_dir)
+    assert health["status"] == "VERIFIED" and health["verified"] is True
+
+def test_admin_audit_trail_persists_across_alert_clearing(tmp_path, monkeypatch):
+    log_file = tmp_path / "alerts.jsonl"
+    audit_file = tmp_path / "admin_audit.jsonl"
+    monkeypatch.setattr(web, "LOG_FILE", log_file)
+    monkeypatch.setattr(web, "ADMIN_AUDIT_FILE", audit_file)
+    log_file.write_text('{"type":"PORT_SCAN","source_ip":"93.184.216.1"}\n', encoding="utf-8")
+
+    client = TestClient(web.app)
+    assert client.post("/api/login", json={"token": web.SESSION_TOKEN}).status_code == 200
+    csrf = re.search(r'<meta name="sentinel-token" content="([^"]+)"', client.get("/").text).group(1)
+    headers = {"X-Sentinel-Token": csrf}
+
+    assert client.post("/api/alerts/clear", headers=headers).status_code == 200
+    assert log_file.read_text(encoding="utf-8") == ""
+
+    audit_entries = [json.loads(line) for line in audit_file.read_text(encoding="utf-8").splitlines()]
+    actions = [e["action"] for e in audit_entries]
+    assert "LOGIN" in actions and "ALERTS_CLEAR" in actions
+    assert client.get("/api/evidence/health", headers=headers).status_code == 200

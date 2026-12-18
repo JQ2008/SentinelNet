@@ -1,4 +1,4 @@
-# SentinelNet v2.8.1
+# SentinelNet v2.8.2
 
 ![Version](https://shields.io) ![Tests](https://shields.io) ![Python](https://shields.io)
 
@@ -33,7 +33,7 @@ python3 -m venv venv
 source venv/bin/activate
 pip install -r requirements.txt
 
-# Run the automated security & packet-synthesis test suite (33 tests, no root required)
+# Run the automated security & packet-synthesis test suite (35 tests, no root required)
 pytest -v
 
 # Start the unified CLI dashboard + Web SOC on loopback (safe dry-run mode)
