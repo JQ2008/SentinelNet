@@ -52,6 +52,7 @@ CONN_SEMAPHORE = threading.Semaphore(25)
 _LOG_LOCK = threading.Lock()
 _LISTENERS_LOCK = threading.Lock()
 _LISTENER_SOCKETS: list[socket.socket] = []
+_ACTIVE_CLIENT_SOCKETS: set[socket.socket] = set()
 
 def sanitize_payload(text: object, max_len: int = 256) -> str:
     cleaned = _CTRL_CHARS_RE.sub("", str(text or ""))
@@ -231,8 +232,14 @@ def handle_ssh_client(conn: socket.socket, addr: tuple[str, int]) -> None:
     conn.settimeout(5.0)
     try:
         conn.sendall(SSH_BANNER)
-        raw_data = conn.recv(1024)
-        payload = sanitize_payload(raw_data.decode("utf-8", errors="replace").strip()) or "<empty>"
+        raw_data = conn.recv(256)
+        first_line = raw_data.decode("utf-8", errors="replace").splitlines()[0].strip() if raw_data else ""
+        if first_line.startswith("SSH-"):
+            payload = sanitize_payload(first_line, max_len=128)
+        elif first_line:
+            payload = f"<non-ssh-client:{len(raw_data)}B>"
+        else:
+            payload = "<empty>"
     except OSError:
         payload = "<no payload / timeout>"
     finally:
@@ -242,6 +249,7 @@ def handle_ssh_client(conn: socket.socket, addr: tuple[str, int]) -> None:
 def handle_telnet_client(conn: socket.socket, addr: tuple[str, int], log_raw: bool = LOG_RAW_CREDS) -> None:
     client_ip, client_port = addr
     conn.settimeout(5.0)
+    has_nonempty_creds = False
     try:
         conn.sendall(b"Ubuntu 22.04.3 LTS\r\nlogin: ")
         raw_user = sanitize_payload(conn.recv(256).decode("utf-8", errors="replace").strip(), max_len=64)
@@ -249,12 +257,13 @@ def handle_telnet_client(conn: socket.socket, addr: tuple[str, int], log_raw: bo
         conn.sendall(b"Password: ")
         pw = sanitize_payload(conn.recv(256).decode("utf-8", errors="replace").strip(), max_len=64)
         logged_pw = pw if log_raw else "[REDACTED]"
-        payload = f"user={user!r}, pass={logged_pw!r}"
+        has_nonempty_creds = bool(raw_user) and bool(pw)
+        payload = f"user={user!r}, pass={logged_pw!r}" if has_nonempty_creds else "<empty telnet credentials>"
     except OSError:
         payload = "<telnet probe / timeout>"
     finally:
         conn.close()
-    log_alert("fake-telnet", client_ip, client_port, payload, credential_attempt=("user=" in payload and "pass=" in payload))
+    log_alert("fake-telnet", client_ip, client_port, payload, credential_attempt=has_nonempty_creds)
 
 def handle_http_client(conn: socket.socket, addr: tuple[str, int], log_raw: bool = LOG_RAW_CREDS) -> None:
     client_ip, client_port = addr
@@ -265,6 +274,8 @@ def handle_http_client(conn: socket.socket, addr: tuple[str, int], log_raw: bool
         cred_attempt = False
         if raw_line.upper().startswith("POST "):
             safe_body, cred_attempt = inspect_and_sanitize_http_body(body, content_type=headers.get("content-type", ""), log_raw=log_raw)
+            if not cred_attempt and body.strip() and any(tok in clean_line.lower() for tok in ("/login", "/auth", "/signin")):
+                cred_attempt = True
             payload = f"{clean_line} | {'creds' if cred_attempt else 'body'}={safe_body}"
             conn.sendall(HTTP_DENIED_PAGE)
         else:
@@ -277,20 +288,34 @@ def handle_http_client(conn: socket.socket, addr: tuple[str, int], log_raw: bool
         conn.close()
     log_alert("fake-http-admin", client_ip, client_port, payload, credential_attempt=cred_attempt)
 
-def _serve_tcp(host: str, port: int, handler, label: str, stop_event: threading.Event | None = None) -> None:
-    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+def _serve_tcp(
+    host: str,
+    port: int,
+    handler,
+    label: str,
+    stop_event: threading.Event | None = None,
+    ready_event: threading.Event | None = None,
+) -> None:
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    server = socket.socket(family, socket.SOCK_STREAM)
     server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     server.settimeout(1.0)
     server.bind((host, port))
     server.listen(15)
     with _LISTENERS_LOCK:
         _LISTENER_SOCKETS.append(server)
+    if ready_event is not None:
+        ready_event.set()
     print(f"[*] SentinelNet {label} listening on {host}:{port}...")
 
     def _guarded(c, a):
+        with _LISTENERS_LOCK:
+            _ACTIVE_CLIENT_SOCKETS.add(c)
         try:
             handler(c, a)
         finally:
+            with _LISTENERS_LOCK:
+                _ACTIVE_CLIENT_SOCKETS.discard(c)
             CONN_SEMAPHORE.release()
 
     try:
@@ -338,7 +363,7 @@ def start_all_honeypots(
 
 def stop_all_honeypots() -> None:
     with _LISTENERS_LOCK:
-        sockets = list(_LISTENER_SOCKETS)
+        sockets = list(_LISTENER_SOCKETS) + list(_ACTIVE_CLIENT_SOCKETS)
     for sock in sockets:
         try:
             sock.close()

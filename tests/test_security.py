@@ -72,7 +72,7 @@ def test_honeypot_captures_payload(tmp_path, monkeypatch):
     alerts = [json.loads(line) for line in log_file.read_text().splitlines()]
     assert len(alerts) == 1
     assert alerts[0]["type"] == "HONEYPOT_HIT"
-    assert alerts[0]["payload"] == "root:secret123"
+    assert alerts[0]["payload"] == "<non-ssh-client:15B>"
 
 def test_responder_protects_loopback_private_and_allowlist(tmp_path, monkeypatch):
     monkeypatch.setattr(responder, "ALLOWLIST_FILE", tmp_path / "allowlist.json")
@@ -607,3 +607,74 @@ def test_failed_rollback_retains_orphaned_recovery_record(tmp_path, monkeypatch)
     res = responder.block_ip("93.184.216.149", dry_run=False)
     assert res.action == "ORPHANED_RULE"
     assert any(b["ip"] == "93.184.216.149" for b in responder.get_active_blocks())
+
+def test_honeypot_ssh_banner_and_empty_telnet_credentials(tmp_path, monkeypatch):
+    log_file = tmp_path / "alerts.jsonl"
+    monkeypatch.setattr(honeypot, "LOG_FILE", log_file)
+
+    ssh_port, telnet_port = 12229, 12329
+    stop_ev = threading.Event()
+    ssh_ready, tel_ready = threading.Event(), threading.Event()
+    threading.Thread(
+        target=honeypot._serve_tcp,
+        args=("127.0.0.1", ssh_port, honeypot.handle_ssh_client, "Test SSH", stop_ev, ssh_ready),
+        daemon=True,
+    ).start()
+    threading.Thread(
+        target=honeypot._serve_tcp,
+        args=("127.0.0.1", telnet_port, honeypot.handle_telnet_client, "Test Telnet", stop_ev, tel_ready),
+        daemon=True,
+    ).start()
+    ssh_ready.wait(timeout=2.0)
+    tel_ready.wait(timeout=2.0)
+
+    with socket.create_connection(("127.0.0.1", ssh_port), timeout=2.0) as s:
+        s.recv(1024)
+        s.sendall(b"SSH-2.0-OpenSSH_9.6\r\n")
+
+    with socket.create_connection(("127.0.0.1", telnet_port), timeout=2.0) as t:
+        t.recv(1024)
+        t.sendall(b"\r\n")
+        t.recv(1024)
+        t.sendall(b"\r\n")
+
+    time.sleep(0.15)
+    stop_ev.set()
+    alerts = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
+    ssh_alert = next(a for a in alerts if a["service"] == "fake-ssh")
+    tel_alert = next(a for a in alerts if a["service"] == "fake-telnet")
+    assert ssh_alert["payload"] == "SSH-2.0-OpenSSH_9.6"
+    assert tel_alert["credential_attempt"] is False
+
+def test_threat_intel_aggregates_highest_confidence_and_enforces_size_limit(tmp_path, monkeypatch):
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ed25519
+
+    priv = ed25519.Ed25519PrivateKey.generate()
+    priv_path = tmp_path / "priv.pem"
+    pub_path = tmp_path / "pub.pem"
+    priv_path.write_bytes(priv.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    pub_path.write_bytes(priv.public_key().public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo))
+
+    feed = tmp_path / "intel.json"
+    monkeypatch.setattr(enrichment, "INTEL_FILE", feed)
+    monkeypatch.setattr(enrichment, "INTEL_PUBKEY_FILE", pub_path)
+
+    # Lower-confidence broad CIDR followed by higher-confidence specific CIDR with same tag
+    payload = {
+        "feeds": [
+            {"cidr": "93.184.0.0/16", "tag": "BOTNET", "confidence": 0.55},
+            {"cidr": "93.184.216.0/24", "tag": "BOTNET", "confidence": 0.96},
+        ]
+    }
+    feed.write_text(json.dumps(payload), encoding="utf-8")
+    enrichment.sign_feed_file(feed, key_path=priv_path)
+    enrichment.reset_intel_cache()
+
+    matches = enrichment.lookup_ip_matches("93.184.216.44", path=feed)
+    assert len(matches) == 1 and matches[0]["confidence"] == 0.96
+
+    # Oversized feed must be rejected cleanly
+    monkeypatch.setattr(enrichment, "MAX_INTEL_FILE_BYTES", 32)
+    enrichment.reset_intel_cache()
+    assert enrichment.lookup_ip_matches("93.184.216.44", path=feed) == []
