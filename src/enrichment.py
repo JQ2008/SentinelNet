@@ -1,18 +1,23 @@
-import hashlib
-import hmac
 import ipaddress
 import json
-import secrets
 import threading
 import time
 from pathlib import Path
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey,
+    Ed25519PublicKey,
+)
 
 INTEL_FILE = Path("data/threat_intel.json")
-INTEL_KEY_FILE = Path("data/.intel_signing.key")
+INTEL_PUBKEY_FILE = Path("data/intel_public.pem")
+INTEL_PRIVKEY_FILE = Path.home() / ".sentinelnet" / "intel_private.pem"
 ALLOW_UNSIGNED_FEEDS = False
 _LOCK = threading.Lock()
 _CACHE_KEY: tuple[str, int, int, str] | None = None
 _PARSED_FEEDS: list[dict] = []
+
 
 def reset_intel_cache() -> None:
     global _CACHE_KEY, _PARSED_FEEDS
@@ -20,29 +25,40 @@ def reset_intel_cache() -> None:
         _CACHE_KEY = None
         _PARSED_FEEDS = []
 
+
 def sign_feed_file(target: Path, key_path: Path | None = None) -> Path:
-    kf = key_path or INTEL_KEY_FILE
+    kf = key_path or INTEL_PRIVKEY_FILE
     if not kf.exists():
-        kf.parent.mkdir(parents=True, exist_ok=True)
-        kf.write_bytes(secrets.token_bytes(32))
-    sig = hmac.new(kf.read_bytes(), target.read_bytes(), hashlib.sha256).hexdigest()
+        raise FileNotFoundError(f"Private signing key not found: {kf}")
+    private_key = serialization.load_pem_private_key(kf.read_bytes(), password=None)
+    if not isinstance(private_key, Ed25519PrivateKey):
+        raise TypeError("Expected an Ed25519 private key.")
+    sig_hex = private_key.sign(target.read_bytes()).hex()
     sig_file = Path(f"{target}.sig")
-    sig_file.write_text(sig + "\n", encoding="utf-8")
+    sig_file.write_text(sig_hex + "\n", encoding="utf-8")
     return sig_file
+
 
 def verify_feed_authenticity(target: Path, key_path: Path | None = None) -> tuple[bool, str]:
     sig_file = Path(f"{target}.sig")
-    kf = key_path or INTEL_KEY_FILE
+    kf = key_path or INTEL_PUBKEY_FILE
     if not sig_file.exists() or not kf.exists():
         return (True, "unsigned") if ALLOW_UNSIGNED_FEEDS else (False, "unsigned_rejected")
     try:
-        expected = sig_file.read_text(encoding="utf-8").strip().split()[0].lower()
-        actual = hmac.new(kf.read_bytes(), target.read_bytes(), hashlib.sha256).hexdigest().lower()
-        if len(expected) != 64 or not hmac.compare_digest(expected, actual):
+        public_key = serialization.load_pem_public_key(kf.read_bytes())
+        if not isinstance(public_key, Ed25519PublicKey):
+            return False, "invalid_public_key"
+        sig_hex = sig_file.read_text(encoding="utf-8").strip().split()[0].lower()
+        sig_bytes = bytes.fromhex(sig_hex)
+        if len(sig_bytes) != 64:
             return False, "signature_mismatch"
-        return True, "hmac_verified"
-    except (OSError, IndexError):
+        public_key.verify(sig_bytes, target.read_bytes())
+        return True, "ed25519_verified"
+    except (InvalidSignature, ValueError):
+        return False, "signature_mismatch"
+    except (OSError, IndexError, TypeError):
         return False, "signature_read_error"
+
 
 def _load_feeds(path: Path | None = None) -> tuple[list[dict], str]:
     global _CACHE_KEY, _PARSED_FEEDS
@@ -104,6 +120,7 @@ def _load_feeds(path: Path | None = None) -> tuple[list[dict], str]:
         except (OSError, json.JSONDecodeError, ValueError, TypeError):
             return [], "invalid"
 
+
 def lookup_ip_matches(ip_str: str, path: Path | None = None, now: float | None = None) -> list[dict]:
     try:
         ip_obj = ipaddress.ip_address(str(ip_str or "").strip())
@@ -128,15 +145,17 @@ def lookup_ip_matches(ip_str: str, path: Path | None = None, now: float | None =
             })
     return matches
 
+
 def lookup_ip_tags(ip_str: str, path: Path | None = None, now: float | None = None) -> list[str]:
     return [m["tag"] for m in lookup_ip_matches(ip_str, path=path, now=now)]
+
 
 def enrich_alert(alert: dict, path: Path | None = None, now: float | None = None) -> dict:
     src_ip = str(alert.get("source_ip", "")).strip()
     matches = lookup_ip_matches(src_ip, path=path, now=now)
     if matches:
         max_conf = max(m["confidence"] for m in matches)
-        verified = any(m["trust"] == "hmac_verified" for m in matches)
+        verified = any(m["trust"] == "ed25519_verified" for m in matches)
         alert["intel_tags"] = [m["tag"] for m in matches]
         alert["intel_confidence"] = round(max_conf, 2)
         alert["intel_verified"] = verified

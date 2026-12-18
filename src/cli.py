@@ -271,7 +271,7 @@ def build_dashboard(
         f"Decoys ({rich_escape(honeypot_host)}): [bold cyan]SSH:{port} HTTP:8080 Telnet:2323[/bold cyan] | "
         f"Defense: {mode_label}"
     )
-    return Panel(table, title="[bold green]SentinelNet v2.6.0 — IDS, Deception & Forensics[/bold green]", subtitle=header)
+    return Panel(table, title="[bold green]SentinelNet v2.6.1 — IDS, Deception & Forensics[/bold green]", subtitle=header)
 
 def _has_firewall_privileges() -> bool:
     if platform.system().lower() == "windows":

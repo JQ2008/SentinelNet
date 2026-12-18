@@ -190,6 +190,7 @@ def test_cross_platform_and_ipv6_firewall_ownership_commands(monkeypatch):
     assert win_cmd[0] == "netsh" and "name=SentinelNet_Block_93.184.216.5_abcd1234" in win_cmd
 
     monkeypatch.setattr(responder, "resolve_firewall_backend", lambda s=None: ("iptables", "iptables"))
+    monkeypatch.setattr(responder.shutil, "which", lambda binary: f"/sbin/{binary}" if binary in ("iptables", "ip6tables") else None)
     v6_cmd = responder.build_firewall_command("2001:db8::99", rule_id="v6id", system_name="Linux")
     assert v6_cmd[0] == "ip6tables" and "SentinelNet:v6id" in v6_cmd
 
@@ -257,11 +258,30 @@ def test_web_soc_enforces_session_auth_cache_headers_and_negative_ttl():
     bad_ttl = client.post("/api/block", json={"ip": "93.184.216.90", "ttl_seconds": -5}, headers={"X-Sentinel-Token": csrf})
     assert bad_ttl.status_code == 400
 
-def test_threat_intel_schema_validation_and_hmac_authenticity(tmp_path, monkeypatch):
+def _write_test_ed25519_keypair(tmp_path: Path) -> tuple[Path, Path]:
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ed25519
+
+    priv = ed25519.Ed25519PrivateKey.generate()
+    priv_path = tmp_path / "intel_private.pem"
+    pub_path = tmp_path / "intel_public.pem"
+    priv_path.write_bytes(priv.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    ))
+    pub_path.write_bytes(priv.public_key().public_bytes(
+        serialization.Encoding.PEM,
+        serialization.PublicFormat.SubjectPublicKeyInfo,
+    ))
+    return priv_path, pub_path
+
+
+def test_threat_intel_schema_validation_and_ed25519_authenticity(tmp_path, monkeypatch):
     feed = tmp_path / "intel.json"
-    key = tmp_path / "intel.key"
+    priv_key, pub_key = _write_test_ed25519_keypair(tmp_path)
     monkeypatch.setattr(enrichment, "INTEL_FILE", feed)
-    monkeypatch.setattr(enrichment, "INTEL_KEY_FILE", key)
+    monkeypatch.setattr(enrichment, "INTEL_PUBKEY_FILE", pub_key)
 
     valid_bytes = b'{"feeds": [{"cidr": "93.184.216.0/24", "tag": "VERIFIED_BAD", "confidence": 0.95}]}'
     feed.write_bytes(valid_bytes)
@@ -270,11 +290,11 @@ def test_threat_intel_schema_validation_and_hmac_authenticity(tmp_path, monkeypa
     assert enrichment.lookup_ip_tags("93.184.216.34", path=feed) == []
 
     # Signed feed loads cleanly; tampering invalidates it
-    sig_file = enrichment.sign_feed_file(feed, key_path=key)
+    sig_file = enrichment.sign_feed_file(feed, key_path=priv_key)
     enrichment.reset_intel_cache()
     assert enrichment.lookup_ip_tags("93.184.216.34", path=feed) == ["VERIFIED_BAD"]
 
-    sig_file.write_text("0" * 64 + "\n", encoding="utf-8")
+    sig_file.write_text("0" * 128 + "\n", encoding="utf-8")
     enrichment.reset_intel_cache()
     assert enrichment.lookup_ip_tags("93.184.216.34", path=feed) == []
 
@@ -320,10 +340,10 @@ def test_cgnat_protection_and_os_rollback_on_state_write_failure(tmp_path, monke
 def test_threat_intel_expiration_evaluated_dynamically(tmp_path, monkeypatch):
     feed = tmp_path / "intel.json"
     feed.write_text('{"feeds": [{"cidr": "93.184.216.0/24", "tag": "TEMP_BAD", "expires_at": 1500}]}', encoding="utf-8")
-    key = tmp_path / "intel.key"
+    priv_key, pub_key = _write_test_ed25519_keypair(tmp_path)
     monkeypatch.setattr(enrichment, "INTEL_FILE", feed)
-    monkeypatch.setattr(enrichment, "INTEL_KEY_FILE", key)
-    enrichment.sign_feed_file(feed, key_path=key)
+    monkeypatch.setattr(enrichment, "INTEL_PUBKEY_FILE", pub_key)
+    enrichment.sign_feed_file(feed, key_path=priv_key)
     enrichment.reset_intel_cache()
 
     assert enrichment.lookup_ip_tags("93.184.216.34", path=feed, now=1000.0) == ["TEMP_BAD"]
@@ -365,15 +385,41 @@ def test_unverified_spoofable_chain_and_non_credential_http_post_are_held():
 @pytest.mark.scapy
 def test_pcap_minimizes_l7_payload_and_manifest_detects_tampering(tmp_path, monkeypatch):
     from scapy.all import Raw
+    from scapy.layers.http import HTTP, HTTPRequest
+
     evidence_dir = tmp_path / "evidence"
     monkeypatch.setattr(detector, "EVIDENCE_DIR", evidence_dir)
     detector.packet_ring_buffer.clear()
 
-    pkt = IP(src="93.184.216.150", dst="10.0.0.1") / TCP(dport=80, flags="S") / Raw(load=b"Authorization: Bearer SecretToken123")
-    detector.packet_ring_buffer.append(pkt)
+    # IPv4 Raw HTTP credentials + Authorization header
+    pkt_raw = IP(src="93.184.216.150", dst="10.0.0.1") / TCP(dport=80, flags="PA") / Raw(
+        load=b"POST /login HTTP/1.1\r\nAuthorization: Bearer SecretToken123\r\n\r\nuser=admin&password=MyPassword99"
+    )
+    # Non-Raw decoded Scapy HTTP layer
+    pkt_http = IP(src="93.184.216.150", dst="10.0.0.1") / TCP(dport=80, flags="PA") / HTTP() / HTTPRequest(
+        Path=b"/api/secret?api_key=TopSecretKey", Authorization=b"Basic YWRtaW46cGFzcw=="
+    )
+    # DNS query layer above UDP
+    pkt_dns = IP(src="93.184.216.150", dst="8.8.8.8") / UDP(dport=53) / DNS(
+        rd=1, qd=DNSQR(qname="sensitive-internal-host.corp.local")
+    )
+    # IPv6 TCP payload
+    pkt_v6 = IPv6(src="2001:db8::150", dst="2001:db8::1") / TCP(dport=443, flags="PA") / Raw(
+        load=b"SessionCookie=SuperSecretIPv6Cookie"
+    )
+
+    detector.packet_ring_buffer.extend([pkt_raw, pkt_http, pkt_dns, pkt_v6])
+
     saved = detector.save_pcap_evidence("PORT_SCAN", "93.184.216.150")
     assert saved is not None
-    assert b"SecretToken123" not in Path(saved).read_bytes()
+    raw_bytes = Path(saved).read_bytes()
+    for secret in (b"SecretToken123", b"MyPassword99", b"TopSecretKey", b"YWRtaW46cGFzcw==", b"sensitive-internal-host"):
+        assert secret not in raw_bytes
+    assert b"[REDACTED_L7_PAYLOAD]" in raw_bytes
+
+    saved_v6 = detector.save_pcap_evidence("PORT_SCAN", "2001:db8::150")
+    assert saved_v6 is not None
+    assert b"SuperSecretIPv6Cookie" not in Path(saved_v6).read_bytes()
 
     ok, msg = detector.verify_evidence_manifest(evidence_dir)
     assert ok is True and msg == "verified"

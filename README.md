@@ -1,4 +1,4 @@
-# SentinelNet v2.6.0
+# SentinelNet v2.6.1
 
 [![SentinelNet CI](https://github.com)](https://github.com)
 
@@ -11,8 +11,8 @@ SentinelNet inspects TCP, ARP, and DNS packets with `scapy`, runs low-interactio
 - **ARP Spoofing & Baseline Pinning (`src/detector.py`):** Records observed IP-to-MAC bindings (`OBSERVED`), pins trusted/initial MACs (`TRUSTED` / `SPOOF_SUSPECT`) so spoofed ARP packets cannot poison the baseline, and marks `ARP_SPOOF` alerts `"auto_block": false` (`ARP_INVESTIGATE`) to prevent gateway self-DoS.
 - **Per-Label Shannon Entropy DNS Tunneling Detector (`src/detector.py`):** Evaluates individual subdomain labels on UDP port `53` for high entropy (`H >= 3.7` bits) indicative of encoded exfiltration or C2 tunneling.
 - **Multi-Stage Intrusion Chain Correlator (`src/correlator.py`):** Tracks per-IP tactics and service context over a sliding 5-minute window with periodic stale-entry pruning, escalating multi-tactic hosts into `CRITICAL` `INTRUSION_CHAIN` alerts.
-- **Schema-Validated Threat-Intel Enrichment (`src/enrichment.py`):** Matches source IPs against local CIDR feeds (`data/threat_intel.json`) with optional `.sha256` sidecar verification, confidence/expiration checks, and `(path, mtime_ns, size)` caching.
-- **SHA-256 Chain-of-Custody PCAP Recorder (`src/detector.py`):** Captures source-filtered `.pcap` evidence (`0o600` files inside `0o700` `logs/evidence/`), rotates managed files (`100` files / `50 MB` cap), and appends SHA-256 digests to `logs/evidence/manifest.jsonl`.
+- **Schema-Validated Threat-Intel Enrichment (`src/enrichment.py`):** Matches source IPs against local CIDR feeds (`data/threat_intel.json`) verified with Ed25519 detached signatures (`data/intel_public.pem` + `data/threat_intel.json.sig`), confidence/expiration checks, and `(path, mtime_ns, size)` caching.
+- **L7-Redacted, Tamper-Evident PCAP Recorder (`src/detector.py`):** Strips L7 payloads above `TCP`/`UDP` by default (`[REDACTED_L7_PAYLOAD]`), captures source-filtered `.pcap` evidence (`0o600` files inside `0o700` `logs/evidence/`), rotates managed files (`100` files / `50 MB` cap), and records hash-chained HMAC-SHA256 entries in `logs/evidence/manifest.jsonl` for local tamper detection.
 - **Low-Interaction Protocol Emulators (`src/honeypot.py`):** Emulates an SSH banner (`2222`), HTTP login page (`8080`), and Telnet prompt (`2323`) bound to `127.0.0.1` by default, with recursive JSON/form/multipart/query-param credential redaction, bounded 8 KB HTTP body parsing, `5.0s` timeouts, `Semaphore(25)` concurrency caps, and `0o600` rotating logs.
 - **Ownership-Tagged, Confidence-Gated Firewall Response (`src/responder.py` & `src/cli.py`):** Tags every created rule (`SentinelNet:<rule_id>`), reserves global capacity (`250` active, `30/min`) atomically under per-IP locks, protects loopback/private RFC1918/gateway/allowlisted IPs, requires high-confidence or corroborated events before auto-blocking, persists state atomically (`logs/firewall_state.json`), and auto-unblocks expired rules (`--block-ttl 900`).
 - **Session-Authenticated Local Web SOC (`src/web.py` & `src/dashboard.html`):** Requires local login against the startup token (`logs/.session_token`, `0o600`) to issue an `HttpOnly; SameSite=Strict` session cookie + CSRF header (`X-Sentinel-Token`), renders all DOM nodes via `textContent` (zero `innerHTML`), sets `Cache-Control: no-store`, and separates `simulated` events from production alert metrics.
@@ -25,13 +25,13 @@ SentinelNet inspects TCP, ARP, and DNS packets with `scapy`, runs low-interactio
 
 ## Quick Start
 ```bash
-git clone https://github.com
+git clone https://github.com/JQ2008/SentinelNet.git
 cd SentinelNet
 python3 -m venv venv
 source venv/bin/activate
 pip install -r requirements.txt
 
-# Run the automated security & packet-synthesis test suite (20 tests, no root required)
+# Run the automated security & packet-synthesis test suite (21 tests, no root required)
 pytest -v
 
 # Start the unified CLI dashboard + Web SOC on loopback (safe dry-run mode)

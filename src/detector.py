@@ -15,7 +15,7 @@ from pathlib import Path
 from src import correlator, enrichment
 
 try:
-    from scapy.all import get_if_list, sniff, wrpcap, ARP, DNS, DNSQR, Ether, IP, IPv6, Raw, TCP
+    from scapy.all import get_if_list, sniff, wrpcap, ARP, DNS, DNSQR, Ether, IP, IPv6, Raw, TCP, UDP
 except ImportError:
     get_if_list = sniff = wrpcap = ARP = DNS = DNSQR = Ether = IP = IPv6 = Raw = TCP = None
 
@@ -129,6 +129,11 @@ def _minimize_packet_for_evidence(pkt):
         return pkt
     try:
         clone = pkt.copy()
+        for transport in (TCP, UDP):
+            if transport is not None and clone.haslayer(transport) and clone[transport].payload:
+                clone[transport].remove_payload()
+                clone[transport].add_payload(Raw(load=b"[REDACTED_L7_PAYLOAD]"))
+                return clone
         if clone.haslayer(Raw):
             clone[Raw].load = b"[REDACTED_L7_PAYLOAD]"
         return clone
