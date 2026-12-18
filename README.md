@@ -1,6 +1,6 @@
-# SentinelNet v2.9.1
+# SentinelNet v2.9.2
 
-![Version](https://img.shields.io/badge/version-2.9.1-blue) ![Tests](https://img.shields.io/badge/tests-39%20passing-brightgreen) ![Python](https://img.shields.io/badge/python-3.10%2B-blue)
+![Version](https://img.shields.io/badge/version-2.9.2-blue) ![Tests](https://img.shields.io/badge/tests-29%20passed%2C%2010%20skipped-informational) ![Python](https://img.shields.io/badge/python-3.10%2B-blue)
 
 A lightweight, cross-platform **Host Intrusion Detection System (IDS), Low-Interaction Protocol Emulator Suite, Forensic Packet Recorder & Local Web SOC** built in Python for **Linux and Windows**.
 
@@ -33,7 +33,7 @@ python3 -m venv venv
 source venv/bin/activate
 pip install -r requirements.txt
 
-# Run the automated security & packet-synthesis test suite (39 tests, no root required)
+# Run the automated security & packet-synthesis test suite (39 collected; 10 scapy tests skip without Scapy)
 pytest -v
 
 # Start the unified CLI dashboard + Web SOC on loopback (safe dry-run mode)

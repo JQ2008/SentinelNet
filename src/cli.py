@@ -276,7 +276,7 @@ def build_dashboard(
         f"Decoys ({rich_escape(honeypot_host)}): [bold cyan]SSH:{port} HTTP:8080 Telnet:2323[/bold cyan] | "
         f"Defense: {mode_label}"
     )
-    return Panel(table, title="[bold green]SentinelNet v2.9.0 — IDS, Deception & Forensics[/bold green]", subtitle=header)
+    return Panel(table, title=f"[bold green]SentinelNet v{__version__} — IDS, Deception & Forensics[/bold green]", subtitle=header)
 
 def validate_startup_config(
     honeypot_host: str,
