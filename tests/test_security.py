@@ -716,3 +716,41 @@ def test_admin_audit_trail_persists_across_alert_clearing(tmp_path, monkeypatch)
     actions = [e["action"] for e in audit_entries]
     assert "LOGIN" in actions and "ALERTS_CLEAR" in actions
     assert client.get("/api/evidence/health", headers=headers).status_code == 200
+
+def test_startup_preflight_validation_and_unified_service_health():
+    # Reject invalid IP, out-of-range ports, and port collisions
+    errs_ip = cli.validate_startup_config("not-an-ip", 2222)
+    assert any("Invalid --honeypot-host" in e for e in errs_ip)
+
+    errs_collision = cli.validate_startup_config("127.0.0.1", 8080)
+    assert any("collision" in e for e in errs_collision)
+
+    errs_web = cli.validate_startup_config("127.0.0.1", 8000, web_enabled=True, web_port=8000)
+    assert any("collision" in e for e in errs_web)
+
+    assert cli.validate_startup_config("127.0.0.1", 2222, web_enabled=True) == []
+
+    health = cli.get_system_health()
+    for section in ("sniffer", "honeypots", "firewall", "threat_intel", "evidence"):
+        assert section in health
+
+def test_honeypot_strict_startup_reports_port_collision():
+    blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    blocker.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    blocker.bind(("127.0.0.1", 19222))
+    blocker.listen(1)
+    stop_ev = threading.Event()
+    try:
+        with pytest.raises(RuntimeError, match="failed to start"):
+            honeypot.start_all_honeypots(
+                host="127.0.0.1",
+                ssh_port=19222,
+                http_port=19880,
+                telnet_port=19323,
+                stop_event=stop_ev,
+                strict=True,
+            )
+    finally:
+        stop_ev.set()
+        honeypot.stop_all_honeypots()
+        blocker.close()

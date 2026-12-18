@@ -53,6 +53,7 @@ _LOG_LOCK = threading.Lock()
 _LISTENERS_LOCK = threading.Lock()
 _LISTENER_SOCKETS: list[socket.socket] = []
 _ACTIVE_CLIENT_SOCKETS: set[socket.socket] = set()
+LISTENER_STATUS: dict[str, dict] = {}
 
 def sanitize_payload(text: object, max_len: int = 256) -> str:
     cleaned = _CTRL_CHARS_RE.sub("", str(text or ""))
@@ -300,8 +301,16 @@ def _serve_tcp(
     server = socket.socket(family, socket.SOCK_STREAM)
     server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     server.settimeout(1.0)
-    server.bind((host, port))
-    server.listen(15)
+    try:
+        server.bind((host, port))
+        server.listen(15)
+    except OSError as exc:
+        LISTENER_STATUS[label] = {"state": "ERROR", "host": host, "port": port, "detail": str(exc)}
+        server.close()
+        if ready_event is not None:
+            ready_event.set()
+        return
+    LISTENER_STATUS[label] = {"state": "RUNNING", "host": host, "port": port, "detail": ""}
     with _LISTENERS_LOCK:
         _LISTENER_SOCKETS.append(server)
     if ready_event is not None:
@@ -334,6 +343,8 @@ def _serve_tcp(
         with _LISTENERS_LOCK:
             if server in _LISTENER_SOCKETS:
                 _LISTENER_SOCKETS.remove(server)
+        if LISTENER_STATUS.get(label, {}).get("state") == "RUNNING":
+            LISTENER_STATUS[label]["state"] = "STOPPED"
         try:
             server.close()
         except OSError:
@@ -348,6 +359,7 @@ def start_all_honeypots(
     http_port: int = HTTP_PORT,
     telnet_port: int = TELNET_PORT,
     stop_event: threading.Event | None = None,
+    strict: bool = False,
 ) -> list[threading.Thread]:
     specs = [
         (ssh_port, handle_ssh_client, "SSH-Banner Emulator"),
@@ -355,10 +367,18 @@ def start_all_honeypots(
         (telnet_port, handle_telnet_client, "Telnet-Prompt Emulator"),
     ]
     threads = []
+    ready_events = []
     for p, fn, lbl in specs:
-        t = threading.Thread(target=_serve_tcp, args=(host, p, fn, lbl, stop_event), daemon=True)
+        ev = threading.Event()
+        ready_events.append((lbl, ev))
+        t = threading.Thread(target=_serve_tcp, args=(host, p, fn, lbl, stop_event, ev), daemon=True)
         t.start()
         threads.append(t)
+    for lbl, ev in ready_events:
+        ev.wait(timeout=2.0)
+        st = LISTENER_STATUS.get(lbl, {})
+        if strict and st.get("state") != "RUNNING":
+            raise RuntimeError(f"Honeypot listener {lbl} failed to start: {st.get('detail', 'timeout')}")
     return threads
 
 def stop_all_honeypots() -> None:

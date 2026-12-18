@@ -276,7 +276,47 @@ def build_dashboard(
         f"Decoys ({rich_escape(honeypot_host)}): [bold cyan]SSH:{port} HTTP:8080 Telnet:2323[/bold cyan] | "
         f"Defense: {mode_label}"
     )
-    return Panel(table, title="[bold green]SentinelNet v2.8.2 — IDS, Deception & Forensics[/bold green]", subtitle=header)
+    return Panel(table, title="[bold green]SentinelNet v2.9.0 — IDS, Deception & Forensics[/bold green]", subtitle=header)
+
+def validate_startup_config(
+    honeypot_host: str,
+    ssh_port: int,
+    http_port: int = honeypot.HTTP_PORT,
+    telnet_port: int = honeypot.TELNET_PORT,
+    web_enabled: bool = False,
+    web_port: int = 8000,
+) -> list[str]:
+    import ipaddress
+    errors: list[str] = []
+    try:
+        ipaddress.ip_address(honeypot_host)
+    except ValueError:
+        errors.append(f"Invalid --honeypot-host IP address: {honeypot_host!r}")
+
+    ports = [("ssh", ssh_port), ("http", http_port), ("telnet", telnet_port)]
+    if web_enabled:
+        ports.append(("web", web_port))
+    seen: dict[int, str] = {}
+    for name, port in ports:
+        if not (1 <= int(port) <= 65535):
+            errors.append(f"Port for {name} ({port}) must be between 1 and 65535")
+        elif port in seen:
+            errors.append(f"Port collision between {seen[port]} and {name} on port {port}")
+        else:
+            seen[port] = name
+    return errors
+
+def get_system_health() -> dict:
+    from src import enrichment
+    _, intel_status = enrichment.verify_feed_authenticity(enrichment.INTEL_FILE)
+    backend_key, backend_label = responder.resolve_firewall_backend()
+    return {
+        "sniffer": dict(detector.SNIFFER_STATUS),
+        "honeypots": dict(honeypot.LISTENER_STATUS),
+        "firewall": {"backend": backend_key, "label": backend_label, "active_blocks": len(responder.get_active_blocks())},
+        "threat_intel": {"status": intel_status},
+        "evidence": detector.get_evidence_health(),
+    }
 
 def _has_firewall_privileges() -> bool:
     if platform.system().lower() == "windows":
@@ -303,6 +343,12 @@ def main() -> None:
 
     if args.block_ttl < 0:
         console.print("[bold red][!] ERROR: --block-ttl must be >= 0 (use 0 for permanent session blocks).[/bold red]")
+        sys.exit(2)
+
+    cfg_errors = validate_startup_config(bind_host, args.honeypot_port, web_enabled=args.web)
+    if cfg_errors:
+        for err in cfg_errors:
+            console.print(f"[bold red][!] CONFIG ERROR: {err}[/bold red]")
         sys.exit(2)
 
     dry_run = not args.active_block

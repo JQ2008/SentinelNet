@@ -163,6 +163,18 @@ def load_allowlist(path: Path | None = None, strict: bool = True) -> set[str]:
                 raise RuntimeError(f"Corrupted or unreadable allowlist file ({target}): {exc}") from exc
             return set()
 
+def _fsync_dir(directory: Path) -> None:
+    if not hasattr(os, "O_DIRECTORY"):
+        return
+    try:
+        dfd = os.open(str(directory), os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        pass
+
 def update_allowlist_atomic(add_ips: set[str] | None = None, path: Path | None = None) -> set[str]:
     target = path or ALLOWLIST_FILE
     with _ALLOWLIST_LOCK:
@@ -184,7 +196,10 @@ def update_allowlist_atomic(add_ips: set[str] | None = None, path: Path | None =
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as tmp_f:
                 tmp_f.write(json.dumps(sorted(current), indent=2) + "\n")
+                tmp_f.flush()
+                os.fsync(tmp_f.fileno())
             os.replace(tmp_name, target)
+            _fsync_dir(target.parent)
             try:
                 os.chmod(target, 0o600)
             except OSError:
