@@ -258,7 +258,7 @@ def get_evidence_health(evidence_dir: Path | None = None) -> dict:
     target_dir = evidence_dir or EVIDENCE_DIR
     manifest = target_dir / "manifest.jsonl"
     if not manifest.exists():
-        return {"status": "EMPTY", "verified": True, "detail": "No manifest recorded yet", "record_count": 0}
+        return {"status": "EMPTY", "verified": None, "detail": "No manifest recorded yet", "record_count": 0}
     try:
         lines = [ln for ln in manifest.read_text(encoding="utf-8").splitlines() if ln.strip()]
     except OSError as exc:
@@ -417,8 +417,9 @@ def handle_arp(pkt, simulated: bool = False) -> None:
         if entry is None:
             if len(arp_table) >= MAX_TRACKED_IPS:
                 evict_key = next((k for k, v in arp_table.items() if v.get("status") != "TRUSTED"), None)
-                if evict_key:
-                    arp_table.pop(evict_key, None)
+                if evict_key is None:
+                    return
+                arp_table.pop(evict_key, None)
             arp_table[src_ip] = {"mac": src_mac, "status": "OBSERVED", "seen_at": str(now)}
             return
 

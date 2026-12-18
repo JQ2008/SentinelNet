@@ -180,12 +180,18 @@ def update_allowlist_atomic(add_ips: set[str] | None = None, path: Path | None =
     with _ALLOWLIST_LOCK:
         current: set[str] = set()
         if target.exists():
+            raw_text = target.read_text(encoding="utf-8")
             try:
-                data = json.loads(target.read_text(encoding="utf-8"))
-                if isinstance(data, list):
-                    current = {norm for item in data if (norm := _normalize_ip(str(item)))}
-            except (json.JSONDecodeError, OSError):
-                pass
+                data = json.loads(raw_text)
+            except json.JSONDecodeError as exc:
+                raise ValueError(
+                    f"Refusing to overwrite corrupted allowlist at {target}; manual recovery required"
+                ) from exc
+            if not isinstance(data, list):
+                raise ValueError(
+                    f"Invalid allowlist format at {target}; expected JSON list"
+                )
+            current = {norm for item in data if (norm := _normalize_ip(str(item)))}
         for raw in (add_ips or set()):
             norm = _normalize_ip(raw)
             if not norm:
@@ -450,11 +456,24 @@ def unblock_ip(ip_str: str, dry_run: bool = False) -> BlockResult:
         if dry_run:
             return BlockResult(ip=clean_ip, action="DRY_RUN_UNBLOCK", reason=f"Would execute: {' '.join(cmd)} (state preserved)", rule_id=rule_id)
 
+        with _BLOCKED_LOCK:
+            prev_meta = _ACTIVE_RULES.get(clean_ip)
+
         try:
             subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT)
             with _BLOCKED_LOCK:
                 _ACTIVE_RULES.pop(clean_ip, None)
-                _save_state_unlocked()
+                try:
+                    _save_state_unlocked()
+                except Exception as save_exc:
+                    if prev_meta is not None:
+                        _ACTIVE_RULES[clean_ip] = prev_meta
+                    return BlockResult(
+                        ip=clean_ip,
+                        action="ERROR",
+                        reason=f"Removed OS rule, but state save failed (restored memory): {save_exc}",
+                        rule_id=rule_id,
+                    )
             return BlockResult(ip=clean_ip, action="UNBLOCKED", reason=f"Removed owned rule {RULE_OWNER_PREFIX}:{rule_id}", rule_id=rule_id)
         except Exception as exc:
             return BlockResult(ip=clean_ip, action="ERROR", reason=str(exc))
@@ -603,3 +622,4 @@ def cleanup_session_blocks() -> dict[str, list[str]]:
     for ip in ips:
         (removed if unblock_ip(ip, dry_run=False).action == "UNBLOCKED" else failed).append(ip)
     return {"removed": removed, "failed": failed}
+

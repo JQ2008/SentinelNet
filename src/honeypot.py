@@ -359,7 +359,7 @@ def start_all_honeypots(
     http_port: int = HTTP_PORT,
     telnet_port: int = TELNET_PORT,
     stop_event: threading.Event | None = None,
-    strict: bool = False,
+    strict: bool = True,
 ) -> list[threading.Thread]:
     specs = [
         (ssh_port, handle_ssh_client, "SSH-Banner Emulator"),

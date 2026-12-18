@@ -103,7 +103,7 @@ async def security_headers_and_rate_limit(request: Request, call_next):
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Content-Security-Policy"] = (
-        "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+        "default-src 'self'; script-src 'self'; "
         "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
         "connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
     )
@@ -127,7 +127,7 @@ def verify_auth(
 
     raise HTTPException(status_code=403, detail="Unauthorized: valid session or X-Sentinel-Token required")
 
-def read_alerts(limit: int = 200) -> tuple[list[dict], int]:
+def read_alerts(limit: int | None = 200) -> tuple[list[dict], int]:
     candidates = [Path(f"{LOG_FILE}.{i}") for i in range(3, 0, -1)] + [LOG_FILE]
     alerts = []
     corrupted = 0
@@ -149,7 +149,13 @@ def read_alerts(limit: int = 200) -> tuple[list[dict], int]:
                     corrupted += 1
             except json.JSONDecodeError:
                 corrupted += 1
-    return list(reversed(alerts[-limit:])), corrupted
+    if limit is None:
+        sliced = alerts
+    elif limit <= 0:
+        sliced = []
+    else:
+        sliced = alerts[-limit:]
+    return list(reversed(sliced)), corrupted
 
 def list_pcaps() -> list[dict]:
     if not detector.EVIDENCE_DIR.exists():
@@ -184,8 +190,8 @@ def _record_admin_audit(action: str, client_ip: str = "local", target: str = "",
             os.chmod(ADMIN_AUDIT_FILE, 0o600)
         except OSError:
             pass
-    except OSError:
-        pass
+    except OSError as exc:
+        raise RuntimeError(f"Failed to write admin audit log: {exc}") from exc
 
 @app.post("/api/login")
 def login(payload: LoginRequest, request: Request, response: Response):
@@ -241,7 +247,7 @@ def get_alerts(
     sentinel_session: str | None = Cookie(default=None),
 ):
     verify_auth(x_sentinel_token, sentinel_session, require_csrf_for_cookie=False)
-    alerts, corrupted_lines = read_alerts(limit=200)
+    alerts, corrupted_lines = read_alerts(limit=None)
     prod_alerts = [a for a in alerts if not a.get("simulated")]
     sim_count = len(alerts) - len(prod_alerts)
 
@@ -361,7 +367,7 @@ def download_pcap(filename: str, x_sentinel_token: str | None = Header(default=N
 @app.get("/api/report")
 def export_report(x_sentinel_token: str | None = Header(default=None), sentinel_session: str | None = Cookie(default=None)):
     verify_auth(x_sentinel_token, sentinel_session, require_csrf_for_cookie=False)
-    alerts, corrupted_lines = read_alerts(limit=500)
+    alerts, corrupted_lines = read_alerts(limit=None)
     prod = [a for a in alerts if not a.get("simulated")]
     sim = [a for a in alerts if a.get("simulated")]
     return JSONResponse(

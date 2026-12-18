@@ -2,6 +2,26 @@
 
 All notable security, reliability, and feature updates to **SentinelNet** are documented in this file.
 
+## [v2.9.0] - 2026-12-18
+### Crash Durability, Honeypot Readiness & Unified Health
+- **Crash Durability & Readiness Checks (`src/responder.py`, `src/honeypot.py`, `src/cli.py`):** Added startup preflight validation, honeypot readiness checks, and a unified service health model.
+
+## [v2.8.2] - 2026-12-18
+### Forensics, Memory Minimization & Admin Audit Trail
+- **Evidence & Audit Hardening (`src/detector.py`, `src/web.py`):** Minimized in-memory packet retention, added the evidence health API, and introduced an administrative audit trail.
+
+## [v2.8.1] - 2026-12-18
+### Detection, Threat-Intel Aggregation & Honeypot Hardening
+- **Detection & Intel Updates (`src/detector.py`, `src/enrichment.py`, `src/honeypot.py`):** Improved threat-intel aggregation and hardened honeypot handling.
+
+## [v2.8.0] - 2026-12-18
+### Safety Fixes & Firewall Recovery
+- **Correlation & Recovery (`src/correlator.py`, `src/detector.py`, `src/responder.py`):** Enforced strict chain verification, destination-aware port-scan tracking, fail-closed allowlist checks, and orphan-safe firewall recovery.
+
+## [v2.7.0] - 2026-12-18
+### Verified-Source Auto-Block & Manifest Checkpoints
+- **Core Hardening (`src/correlator.py`, `src/detector.py`, `src/responder.py`):** Added verified-source auto-blocking, manifest prune checkpoints, backend persistence, and DNS label redaction.
+
 ## [v2.6.0] - 2026-12-18
 ### Crash-Safe State Recovery, Payload Minimization & Signed Manifests
 - **Corrupted State Preservation & OS Rule Recovery (`src/responder.py`):** Backed up unreadable `firewall_state.json` files (`*.corrupt.<ts>`) instead of overwriting them with empty state, scanned live OS firewall rules for `SentinelNet:<rule_id>` ownership tags to recover orphaned blocks, and verified `ip6tables` availability before generating IPv6 rules.
