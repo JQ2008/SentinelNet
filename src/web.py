@@ -1,3 +1,4 @@
+import hashlib
 import hmac
 import ipaddress
 import json
@@ -7,7 +8,7 @@ import time
 from collections import Counter, OrderedDict, deque
 from datetime import datetime, timezone
 from pathlib import Path
-from fastapi import Cookie, FastAPI, Header, HTTPException, Request, Response
+from fastapi import Query, Cookie, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
@@ -157,6 +158,19 @@ def read_alerts(limit: int | None = 200) -> tuple[list[dict], int]:
         sliced = alerts[-limit:]
     return list(reversed(sliced)), corrupted
 
+MAX_AUDIT_PAGE_LIMIT = 1000
+
+def _paginate_items(items: list, limit: int | None, offset: int = 0) -> tuple[list, int, bool]:
+    safe_offset = max(0, int(offset))
+    total = len(items)
+    if safe_offset >= total:
+        return [], total, False
+    if limit is None:
+        return items[safe_offset:], total, False
+    safe_limit = max(1, min(int(limit), MAX_AUDIT_PAGE_LIMIT))
+    end = safe_offset + safe_limit
+    return items[safe_offset:end], total, end < total
+
 def list_pcaps() -> list[dict]:
     if not detector.EVIDENCE_DIR.exists():
         return []
@@ -173,23 +187,77 @@ def list_pcaps() -> list[dict]:
             continue
     return entries
 
+_AUDIT_CHAIN_LOCK = threading.Lock()
+
+def _compute_audit_entry_hash(entry_body: dict, prev_hash: str) -> str:
+    payload = json.dumps(entry_body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(prev_hash.encode("utf-8") + b"|" + payload).hexdigest()
+
+def _read_last_audit_hash(audit_file: Path) -> str:
+    if not audit_file.exists():
+        return "GENESIS"
+    try:
+        lines = [ln for ln in audit_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    except OSError:
+        return "GENESIS"
+    if not lines:
+        return "GENESIS"
+    try:
+        last = json.loads(lines[-1])
+        if isinstance(last, dict) and isinstance(last.get("entry_hash"), str):
+            return last["entry_hash"]
+    except json.JSONDecodeError:
+        pass
+    return "GENESIS"
+
+def verify_admin_audit_chain(audit_file: Path | None = None) -> tuple[bool, str]:
+    target = audit_file or ADMIN_AUDIT_FILE
+    if not target.exists():
+        return True, "empty"
+    prev_hash = "GENESIS"
+    try:
+        lines = [ln for ln in target.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    except OSError as exc:
+        return False, f"unreadable: {exc}"
+    for idx, line in enumerate(lines, start=1):
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            return False, f"corrupt json at line {idx}"
+        if not isinstance(record, dict):
+            return False, f"invalid record type at line {idx}"
+        claimed_prev = record.get("prev_hash")
+        claimed_hash = record.get("entry_hash")
+        if claimed_prev != prev_hash:
+            return False, f"broken prev_hash link at line {idx}"
+        body = {k: v for k, v in record.items() if k != "entry_hash"}
+        expected = _compute_audit_entry_hash(body, prev_hash)
+        if not isinstance(claimed_hash, str) or not hmac.compare_digest(claimed_hash, expected):
+            return False, f"hash mismatch at line {idx}"
+        prev_hash = claimed_hash
+    return True, f"verified {len(lines)} entries"
+
 def _record_admin_audit(action: str, client_ip: str = "local", target: str = "", outcome: str = "ok") -> None:
     try:
-        ADMIN_AUDIT_FILE.parent.mkdir(parents=True, exist_ok=True)
-        entry = {
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "action": action,
-            "client_ip": str(client_ip)[:64],
-            "target": str(target)[:128],
-            "outcome": str(outcome)[:64],
-        }
-        with ADMIN_AUDIT_FILE.open("a", encoding="utf-8") as af:
-            af.write(json.dumps(entry) + "\n")
-        try:
-            import os
-            os.chmod(ADMIN_AUDIT_FILE, 0o600)
-        except OSError:
-            pass
+        with _AUDIT_CHAIN_LOCK:
+            ADMIN_AUDIT_FILE.parent.mkdir(parents=True, exist_ok=True)
+            prev_hash = _read_last_audit_hash(ADMIN_AUDIT_FILE)
+            entry = {
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "action": action,
+                "client_ip": str(client_ip)[:64],
+                "target": str(target)[:128],
+                "outcome": str(outcome)[:64],
+                "prev_hash": prev_hash,
+            }
+            entry["entry_hash"] = _compute_audit_entry_hash({k: v for k, v in entry.items() if k != "entry_hash"}, prev_hash)
+            with ADMIN_AUDIT_FILE.open("a", encoding="utf-8") as af:
+                af.write(json.dumps(entry) + "\n")
+            try:
+                import os
+                os.chmod(ADMIN_AUDIT_FILE, 0o600)
+            except OSError:
+                pass
     except OSError as exc:
         raise RuntimeError(f"Failed to write admin audit log: {exc}") from exc
 
@@ -243,6 +311,8 @@ def get_alerts(
     threat_type: str = "ALL",
     q: str = "",
     include_simulated: bool = True,
+    limit: int | None = Query(default=200, ge=1, le=1000),
+    offset: int = Query(default=0, ge=0),
     x_sentinel_token: str | None = Header(default=None),
     sentinel_session: str | None = Cookie(default=None),
 ):
@@ -260,11 +330,16 @@ def get_alerts(
     if q.strip():
         needle = q.strip().lower()
         filtered = [a for a in filtered if needle in json.dumps(a).lower()]
+    paged_alerts, total_matching, has_more = _paginate_items(filtered, limit=limit, offset=offset)
 
     return {
         "total": len(prod_alerts),
         "simulated_total": sim_count,
         "corrupted_lines": corrupted_lines,
+            "total_matching": total_matching,
+            "offset": max(0, offset),
+            "limit": limit,
+            "has_more": has_more,
         "by_type": dict(by_type),
         "top_attackers": by_ip.most_common(5),
         "allowlist": sorted(responder.load_allowlist()),
@@ -276,7 +351,7 @@ def get_alerts(
         ],
         "pcaps": list_pcaps(),
         "evidence_health": detector.get_evidence_health(),
-        "alerts": filtered[:40],
+        "alerts": paged_alerts,
     }
 
 @app.post("/api/simulate/{scenario}")
@@ -365,13 +440,31 @@ def download_pcap(filename: str, x_sentinel_token: str | None = Header(default=N
     return FileResponse(path=candidate, filename=candidate.name, media_type="application/vnd.tcpdump.pcap")
 
 @app.get("/api/report")
-def export_report(x_sentinel_token: str | None = Header(default=None), sentinel_session: str | None = Cookie(default=None)):
+def export_report(
+    limit: int | None = Query(default=None, ge=1, le=1000),
+    offset: int = Query(default=0, ge=0),
+    x_sentinel_token: str | None = Header(default=None),
+    sentinel_session: str | None = Cookie(default=None),
+):
     verify_auth(x_sentinel_token, sentinel_session, require_csrf_for_cookie=False)
     alerts, corrupted_lines = read_alerts(limit=None)
-    prod = [a for a in alerts if not a.get("simulated")]
-    sim = [a for a in alerts if a.get("simulated")]
+    prod_all = [a for a in alerts if not a.get("simulated")]
+    sim_all = [a for a in alerts if a.get("simulated")]
+    prod_page, total_prod, prod_has_more = _paginate_items(prod_all, limit=limit, offset=offset)
+    sim_page, total_sim, sim_has_more = _paginate_items(sim_all, limit=limit, offset=offset)
     return JSONResponse(
-        content={"project": f"SentinelNet v{__version__}", "production_alert_count": len(prod), "simulated_alert_count": len(sim), "corrupted_lines": corrupted_lines, "incidents": prod, "simulations": sim},
+        content={
+            "project": f"SentinelNet v{__version__}",
+            "production_alert_count": len(prod_all),
+            "simulated_alert_count": len(sim_all),
+            "total_matching": len(prod_all) + len(sim_all),
+            "offset": max(0, offset),
+            "limit": limit,
+            "has_more": prod_has_more or sim_has_more,
+            "corrupted_lines": corrupted_lines,
+            "incidents": prod_page,
+            "simulations": sim_page,
+        },
         headers={"Content-Disposition": "attachment; filename=sentinelnet_incident_report.json"},
     )
 

@@ -754,3 +754,102 @@ def test_honeypot_strict_startup_reports_port_collision():
         stop_ev.set()
         honeypot.stop_all_honeypots()
         blocker.close()
+
+
+def test_admin_audit_chain_verifies_and_detects_tampering(tmp_path, monkeypatch):
+    audit_file = tmp_path / "admin_audit.jsonl"
+    monkeypatch.setattr(web, "ADMIN_AUDIT_FILE", audit_file)
+
+    web._record_admin_audit("LOGIN", client_ip="127.0.0.1", outcome="authenticated")
+    web._record_admin_audit("BLOCK_IP", client_ip="127.0.0.1", target="93.184.216.10", outcome="ok")
+    web._record_admin_audit("LOGOUT", client_ip="127.0.0.1", outcome="ok")
+
+    ok, detail = web.verify_admin_audit_chain(audit_file)
+    assert ok is True, detail
+    assert "3 entries" in detail
+
+    lines = audit_file.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 3
+
+    # 1. Tamper with a recorded field without recomputing entry_hash
+    tampered_payload = lines.copy()
+    rec1 = json.loads(tampered_payload[1])
+    rec1["target"] = "198.51.100.99"
+    tampered_payload[1] = json.dumps(rec1)
+    payload_file = tmp_path / "tampered_payload.jsonl"
+    payload_file.write_text("\n".join(tampered_payload) + "\n", encoding="utf-8")
+    ok, detail = web.verify_admin_audit_chain(payload_file)
+    assert ok is False
+    assert "hash mismatch" in detail
+
+    # 2. Break the prev_hash chain link
+    broken_link = lines.copy()
+    rec2 = json.loads(broken_link[2])
+    rec2["prev_hash"] = "0" * 64
+    broken_link[2] = json.dumps(rec2)
+    link_file = tmp_path / "broken_link.jsonl"
+    link_file.write_text("\n".join(broken_link) + "\n", encoding="utf-8")
+    ok, detail = web.verify_admin_audit_chain(link_file)
+    assert ok is False
+    assert "broken prev_hash link" in detail
+
+    # 3. Corrupt JSON tail
+    corrupt_file = tmp_path / "corrupt_tail.jsonl"
+    corrupt_file.write_text(lines[0] + "\n{not-json\n", encoding="utf-8")
+    ok, detail = web.verify_admin_audit_chain(corrupt_file)
+    assert ok is False
+    assert "corrupt json" in detail
+
+
+def test_alerts_and_report_pagination_bounds(tmp_path, monkeypatch):
+    log_file = tmp_path / "alerts.jsonl"
+    audit_file = tmp_path / "admin_audit.jsonl"
+    monkeypatch.setattr(web, "LOG_FILE", log_file)
+    monkeypatch.setattr(web, "ADMIN_AUDIT_FILE", audit_file)
+
+    records = [
+        {"type": "PORT_SCAN", "source_ip": f"93.184.216.{i}", "simulated": False}
+        for i in range(1, 6)
+    ] + [
+        {"type": "DNS_TUNNEL", "source_ip": "198.51.100.10", "simulated": True},
+        {"type": "DNS_TUNNEL", "source_ip": "198.51.100.11", "simulated": True},
+    ]
+    log_file.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+
+    client = TestClient(web.app)
+    login = client.post("/api/login", json={"token": web.SESSION_TOKEN})
+    assert login.status_code == 200
+    csrf = login.json().get("csrf_token") or login.json().get("csrf")
+    headers = {"X-Sentinel-Token": csrf} if csrf else {}
+
+    # /api/alerts bounded page + metadata
+    page = client.get("/api/alerts?limit=2&offset=1", headers=headers)
+    assert page.status_code == 200
+    body = page.json()
+    assert body["total_matching"] == 7
+    assert body["offset"] == 1
+    assert body["limit"] == 2
+    assert body["has_more"] is True
+    assert len(body["alerts"]) == 2
+
+    # Offset past end returns empty slice and has_more=False
+    past = client.get("/api/alerts?limit=2&offset=50", headers=headers)
+    assert past.status_code == 200
+    assert past.json()["alerts"] == []
+    assert past.json()["has_more"] is False
+
+    # /api/report bounded slices while preserving full counts
+    report = client.get("/api/report?limit=2&offset=0", headers=headers)
+    assert report.status_code == 200
+    rep = report.json()
+    assert rep["production_alert_count"] == 5
+    assert rep["simulated_alert_count"] == 2
+    assert rep["total_matching"] == 7
+    assert len(rep["incidents"]) == 2
+    assert len(rep["simulations"]) == 2
+    assert rep["has_more"] is True
+
+    # Out-of-range query parameters fail closed with 422
+    for bad_qs in ("limit=0", "limit=1001", "limit=5000", "offset=-1"):
+        assert client.get(f"/api/alerts?{bad_qs}", headers=headers).status_code == 422
+        assert client.get(f"/api/report?{bad_qs}", headers=headers).status_code == 422
