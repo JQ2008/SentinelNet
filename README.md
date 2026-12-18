@@ -1,6 +1,6 @@
-# SentinelNet v2.9.0
+# SentinelNet v2.9.1
 
-![Version](https://shields.io) ![Tests](https://shields.io) ![Python](https://shields.io)
+![Version](https://img.shields.io/badge/version-2.9.1-blue) ![Tests](https://img.shields.io/badge/tests-39%20passing-brightgreen) ![Python](https://img.shields.io/badge/python-3.10%2B-blue)
 
 A lightweight, cross-platform **Host Intrusion Detection System (IDS), Low-Interaction Protocol Emulator Suite, Forensic Packet Recorder & Local Web SOC** built in Python for **Linux and Windows**.
 
@@ -50,3 +50,8 @@ sudo ./venv/bin/python -m src.cli --iface lo --web
 - `--allow-private-block`: Permit active blocking of RFC1918 private LAN addresses (protected by default).
 - `--block-ttl <sec>`: Auto-unblock TTL in seconds (`>= 0`; default: `900` / 15 minutes; `0` = permanent for session).
 - `--cleanup-on-exit`: Remove SentinelNet-owned firewall rules cleanly when exiting.
+
+## Security & Contact
+See [SECURITY.md](SECURITY.md) for the threat model, trust boundaries, and audit chaining details.
+
+Maintained by **JQ2008** via GitHub.
