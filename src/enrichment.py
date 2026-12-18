@@ -1,3 +1,4 @@
+import os
 import ipaddress
 import json
 import threading
@@ -26,11 +27,19 @@ def reset_intel_cache() -> None:
         _PARSED_FEEDS = []
 
 
-def sign_feed_file(target: Path, key_path: Path | None = None) -> Path:
+def sign_feed_file(
+    target: Path,
+    key_path: Path | None = None,
+    password: bytes | None = None,
+) -> Path:
     kf = key_path or INTEL_PRIVKEY_FILE
     if not kf.exists():
         raise FileNotFoundError(f"Private signing key not found: {kf}")
-    private_key = serialization.load_pem_private_key(kf.read_bytes(), password=None)
+    if password is None:
+        env_pass = os.environ.get("SENTINELNET_SIGNING_PASS")
+        if env_pass:
+            password = env_pass.encode("utf-8")
+    private_key = serialization.load_pem_private_key(kf.read_bytes(), password=password)
     if not isinstance(private_key, Ed25519PrivateKey):
         raise TypeError("Expected an Ed25519 private key.")
     sig_hex = private_key.sign(target.read_bytes()).hex()

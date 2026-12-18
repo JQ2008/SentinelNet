@@ -428,3 +428,31 @@ def test_pcap_minimizes_l7_payload_and_manifest_detects_tampering(tmp_path, monk
     Path(saved).write_bytes(b"tampered")
     ok2, _ = detector.verify_evidence_manifest(evidence_dir)
     assert ok2 is False
+
+def test_encrypted_ed25519_private_key_signing(tmp_path, monkeypatch):
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ed25519
+
+    priv = ed25519.Ed25519PrivateKey.generate()
+    priv_path = tmp_path / "enc_priv.pem"
+    pub_path = tmp_path / "enc_pub.pem"
+    passphrase = b"CorrectHorseBatteryStaple!"
+
+    priv_path.write_bytes(priv.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.BestAvailableEncryption(passphrase),
+    ))
+    pub_path.write_bytes(priv.public_key().public_bytes(
+        serialization.Encoding.PEM,
+        serialization.PublicFormat.SubjectPublicKeyInfo,
+    ))
+
+    feed = tmp_path / "intel.json"
+    feed.write_bytes(b'{"feeds": [{"cidr": "93.184.216.0/24", "tag": "ENC_KEY_BAD", "confidence": 0.95}]}')
+    monkeypatch.setattr(enrichment, "INTEL_FILE", feed)
+    monkeypatch.setattr(enrichment, "INTEL_PUBKEY_FILE", pub_path)
+
+    enrichment.sign_feed_file(feed, key_path=priv_path, password=passphrase)
+    enrichment.reset_intel_cache()
+    assert enrichment.lookup_ip_tags("93.184.216.34", path=feed) == ["ENC_KEY_BAD"]
