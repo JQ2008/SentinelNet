@@ -148,18 +148,20 @@ def get_local_interface_ips() -> set[str]:
         pass
     return local_ips
 
-def load_allowlist(path: Path | None = None) -> set[str]:
+def load_allowlist(path: Path | None = None, strict: bool = True) -> set[str]:
     target = path or ALLOWLIST_FILE
     with _ALLOWLIST_LOCK:
         if not target.exists():
             return set()
         try:
             data = json.loads(target.read_text(encoding="utf-8"))
-            if isinstance(data, list):
-                return {norm for item in data if (norm := _normalize_ip(str(item)))}
-        except (json.JSONDecodeError, OSError):
-            pass
-        return set()
+            if not isinstance(data, list):
+                raise ValueError("Allowlist JSON must be a list of IP addresses")
+            return {norm for item in data if (norm := _normalize_ip(str(item)))}
+        except (json.JSONDecodeError, OSError, ValueError) as exc:
+            if strict:
+                raise RuntimeError(f"Corrupted or unreadable allowlist file ({target}): {exc}") from exc
+            return set()
 
 def update_allowlist_atomic(add_ips: set[str] | None = None, path: Path | None = None) -> set[str]:
     target = path or ALLOWLIST_FILE
@@ -245,7 +247,11 @@ def is_safe_to_block(
     if not clean_ip:
         return False, "Invalid IP address format"
 
-    allowed = DEFAULT_ALLOWLIST | get_local_interface_ips() | load_allowlist() | (allowlist or set())
+    try:
+        disk_allowlist = load_allowlist(strict=True)
+    except RuntimeError as exc:
+        return False, str(exc)
+    allowed = DEFAULT_ALLOWLIST | get_local_interface_ips() | disk_allowlist | (allowlist or set())
     if clean_ip in allowed:
         return False, "IP is in explicit, gateway, or local interface allowlist"
 
@@ -380,14 +386,32 @@ def block_ip(
                 _ACTIVE_RULES[clean_ip] = {"expires_mono": (applied_at + effective_ttl) if effective_ttl else None, "rule_id": rule_id, "backend": backend_key}
                 _save_state_unlocked()
         except OSError as exc:
-            # Roll back OS rule if persistence fails so OS firewall never outlives state tracking
+            # Roll back OS rule if persistence fails and verify rollback succeeded
+            rollback_ok = False
             try:
                 undo_cmd = build_unblock_command(clean_ip, rule_id=rule_id, backend_override=backend_key)
-                subprocess.run(undo_cmd, check=False, capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT)
+                undo_res = subprocess.run(undo_cmd, check=False, capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT)
+                rollback_ok = (undo_res is None) or (getattr(undo_res, "returncode", 0) == 0)
             except Exception:
-                pass
-            _rollback_reservation(clean_ip, reserved_ts)
-            return BlockResult(ip=clean_ip, action="ERROR", reason=f"Rolled back OS rule after state write failure: {exc}")
+                rollback_ok = False
+
+            if rollback_ok:
+                _rollback_reservation(clean_ip, reserved_ts)
+                return BlockResult(ip=clean_ip, action="ERROR", reason=f"Rolled back OS rule after state write failure: {exc}")
+
+            with _BLOCKED_LOCK:
+                _ACTIVE_RULES[clean_ip] = {
+                    "expires_mono": (applied_at + effective_ttl) if effective_ttl else None,
+                    "rule_id": rule_id,
+                    "backend": backend_key,
+                    "orphaned": True,
+                }
+            return BlockResult(
+                ip=clean_ip,
+                action="ORPHANED_RULE",
+                reason=f"State persistence and OS rollback both failed; retained recovery record for {RULE_OWNER_PREFIX}:{rule_id}: {exc}",
+                rule_id=rule_id,
+            )
 
         return BlockResult(ip=clean_ip, action="BLOCKED", reason=f"Applied owned rule {RULE_OWNER_PREFIX}:{rule_id} via {cmd[0]}", expires_in=effective_ttl, rule_id=rule_id)
 
@@ -420,28 +444,43 @@ def unblock_ip(ip_str: str, dry_run: bool = False) -> BlockResult:
         except Exception as exc:
             return BlockResult(ip=clean_ip, action="ERROR", reason=str(exc))
 
-def _discover_owned_os_rules() -> dict[str, str]:
-    """Scans live OS firewall output for SentinelNet:<rule_id> tags to recover orphaned rules."""
-    recovered: dict[str, str] = {}
-    backend, _ = resolve_firewall_backend()
-    try:
-        if backend == "ufw" and shutil.which("ufw"):
+def _discover_owned_os_rules() -> dict[str, tuple[str, str]]:
+    """Scans all supported OS firewall backends for SentinelNet-owned rules -> {ip: (rule_id, backend)}."""
+    recovered: dict[str, tuple[str, str]] = {}
+    if platform.system().lower() == "windows":
+        try:
+            out = subprocess.run(
+                ["netsh", "advfirewall", "firewall", "show", "rule", "name=all"],
+                capture_output=True, text=True, timeout=5.0,
+            ).stdout or ""
+            for m in re.finditer(r"Rule Name:\s*SentinelNet_Block_([0-9a-fA-F:.]+)_([0-9a-fA-F]+)", out):
+                if (ip := _normalize_ip(m.group(1))):
+                    recovered[ip] = (m.group(2), "netsh")
+        except Exception:
+            pass
+        return recovered
+
+    if shutil.which("ufw"):
+        try:
             out = subprocess.run(["ufw", "status"], capture_output=True, text=True, timeout=4.0).stdout or ""
             for m in re.finditer(r"DENY\s+([0-9a-fA-F:.]+).*?#\s*SentinelNet:([0-9a-fA-F]+)", out):
                 if (ip := _normalize_ip(m.group(1))):
-                    recovered[ip] = m.group(2)
-        elif backend == "iptables":
-            for bin_name in ("iptables", "ip6tables"):
-                if not shutil.which(bin_name):
-                    continue
-                out = subprocess.run([bin_name, "-S", "INPUT"], capture_output=True, text=True, timeout=4.0).stdout or ""
-                for line in out.splitlines():
-                    ip_m = re.search(r"-s\s+([0-9a-fA-F:.]+)", line)
-                    id_m = re.search(r'--comment\s+"?SentinelNet:([0-9a-fA-F]+)"?', line)
-                    if ip_m and id_m and (ip := _normalize_ip(ip_m.group(1))):
-                        recovered[ip] = id_m.group(1)
-    except Exception:
-        pass
+                    recovered[ip] = (m.group(2), "ufw")
+        except Exception:
+            pass
+
+    for bin_name in ("iptables", "ip6tables"):
+        if not shutil.which(bin_name):
+            continue
+        try:
+            out = subprocess.run([bin_name, "-S", "INPUT"], capture_output=True, text=True, timeout=4.0).stdout or ""
+            for line in out.splitlines():
+                ip_m = re.search(r"-s\s+([0-9a-fA-F:.]+)", line)
+                id_m = re.search(r'--comment\s+"?SentinelNet:([0-9a-fA-F]+)"?', line)
+                if ip_m and id_m and (ip := _normalize_ip(ip_m.group(1))):
+                    recovered.setdefault(ip, (id_m.group(1), "iptables"))
+        except Exception:
+            pass
     return recovered
 
 def reconcile_persisted_blocks(path: Path | None = None, dry_run: bool = False) -> dict[str, list[str]]:
@@ -451,18 +490,19 @@ def reconcile_persisted_blocks(path: Path | None = None, dry_run: bool = False) 
     expired_retained: list[str] = []
     backups: list[str] = []
     corrupted = False
+    missing_state = not target.exists()
 
-    if not target.exists():
-        return {"restored": restored, "expired": expired_removed, "retained": expired_retained, "corrupted_backups": backups}
-
-    try:
-        payload = json.loads(target.read_text(encoding="utf-8"))
-        if not isinstance(payload, dict) or not isinstance(payload.get("blocks"), dict):
-            raise ValueError("Invalid firewall state schema")
-        blocks = payload["blocks"]
-    except Exception:
-        corrupted = True
+    if missing_state:
         blocks = {}
+    else:
+        try:
+            payload = json.loads(target.read_text(encoding="utf-8"))
+            if not isinstance(payload, dict) or not isinstance(payload.get("blocks"), dict):
+                raise ValueError("Invalid firewall state schema")
+            blocks = payload["blocks"]
+        except Exception:
+            corrupted = True
+            blocks = {}
 
     now_wall = time.time()
     now_mono = time.monotonic()
@@ -492,21 +532,21 @@ def reconcile_persisted_blocks(path: Path | None = None, dry_run: bool = False) 
                 restored.append(clean_ip)
 
         if corrupted:
-            # Preserve corrupted file instead of overwriting it with empty state
             backup_path = target.with_name(f"{target.name}.corrupt.{int(now_wall)}")
             try:
                 os.replace(target, backup_path)
                 backups.append(str(backup_path))
             except OSError:
                 pass
-            # Recover any SentinelNet-owned rules still present in the OS firewall
-            for os_ip, os_rule_id in _discover_owned_os_rules().items():
+
+        if corrupted or missing_state:
+            for os_ip, info in _discover_owned_os_rules().items():
+                os_rule_id, os_backend = info if isinstance(info, tuple) else (info, resolve_firewall_backend()[0])
                 if os_ip not in _ACTIVE_RULES:
-                    _ACTIVE_RULES[os_ip] = {"expires_mono": None, "rule_id": os_rule_id}
+                    _ACTIVE_RULES[os_ip] = {"expires_mono": None, "rule_id": os_rule_id, "backend": os_backend}
                     restored.append(os_ip)
-            if _ACTIVE_RULES:
-                _save_state_unlocked(target)
-        else:
+
+        if _ACTIVE_RULES:
             _save_state_unlocked(target)
 
     for ip in to_unblock:

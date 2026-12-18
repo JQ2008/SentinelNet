@@ -217,7 +217,7 @@ def test_firewall_ownership_dry_run_preservation_and_corrupted_state_recovery(tm
     # Corrupted state file must be backed up (never overwritten) and surviving OS rules recovered
     state_file.write_text("{corrupted-json", encoding="utf-8")
     responder.reset_blocked_cache(clear_state_file=False)
-    monkeypatch.setattr(responder, "_discover_owned_os_rules", lambda: {"93.184.216.51": "deadbeef"})
+    monkeypatch.setattr(responder, "_discover_owned_os_rules", lambda: {"93.184.216.51": ("deadbeef", "iptables")})
     rec = responder.reconcile_persisted_blocks(path=state_file, dry_run=False)
     assert len(rec["corrupted_backups"]) == 1 and Path(rec["corrupted_backups"][0]).exists()
     assert rec["restored"] == ["93.184.216.51"]
@@ -537,3 +537,73 @@ def test_web_soc_reads_all_rotated_logs_and_sets_csp_headers(tmp_path, monkeypat
     resp = TestClient(web.app).get("/")
     assert "frame-ancestors 'none'" in resp.headers.get("content-security-policy", "")
     assert resp.headers.get("x-frame-options") == "DENY"
+
+def test_mixed_trust_intrusion_chain_and_sticky_verification_prevented():
+    correlator.reset_correlator()
+    cli.reset_response_state()
+
+    # Verified honeypot hit + unverified SYN scan from same IP must NOT produce a verified chain
+    assert correlator.record_tactic("93.184.216.130", "HONEYPOT_HIT", now=100.0, verified_source=True, dst_ip="10.0.0.5") is None
+    chain = correlator.record_tactic("93.184.216.130", "PORT_SCAN", now=110.0, verified_source=False, dst_ip="10.0.0.5")
+    assert chain is not None and chain["verified_source"] is False
+    assert cli.evaluate_alert_response(chain, dry_run=True, now=110.0) == "UNVERIFIED_CHAIN"
+
+    # Later unverified HONEYPOT_HIT must not inherit prior verified=True
+    correlator.reset_correlator()
+    assert correlator.record_tactic("93.184.216.131", "HONEYPOT_HIT", now=100.0, verified_source=True, dst_ip="10.0.0.5") is None
+    assert correlator.record_tactic("93.184.216.131", "HONEYPOT_HIT", now=105.0, verified_source=False, dst_ip="10.0.0.5") is None
+    chain2 = correlator.record_tactic("93.184.216.131", "PORT_SCAN", now=110.0, verified_source=True, dst_ip="10.0.0.5")
+    assert chain2 is not None and chain2["verified_source"] is False
+
+@pytest.mark.scapy
+def test_port_scan_is_bound_per_destination_ip(tmp_path, monkeypatch):
+    log_file = tmp_path / "alerts.jsonl"
+    monkeypatch.setattr(detector, "LOG_FILE", log_file)
+    detector.reset_port_history()
+
+    # 12 probes spread across 12 distinct destinations (1 port each) must NOT alert as a port scan
+    for idx in range(12):
+        pkt = IP(src="93.184.216.140", dst=f"10.0.1.{idx + 1}") / TCP(dport=8000 + idx, flags="S")
+        detector.analyze_packet(pkt)
+    assert not log_file.exists() or log_file.read_text(encoding="utf-8").strip() == ""
+
+def test_allowlist_corruption_fails_closed_and_missing_state_recovers_backend(tmp_path, monkeypatch):
+    al_file = tmp_path / "allowlist.json"
+    state_file = tmp_path / "firewall_state.json"
+    monkeypatch.setattr(responder, "ALLOWLIST_FILE", al_file)
+    monkeypatch.setattr(responder, "STATE_FILE", state_file)
+    responder.reset_blocked_cache(clear_state_file=True)
+
+    # Corrupted allowlist must fail closed (block refused with ERROR)
+    al_file.write_text("{corrupt-allowlist", encoding="utf-8")
+    res = responder.block_ip("93.184.216.145", dry_run=True)
+    assert res.action == "SKIPPED" and "Corrupted" in res.reason
+
+    # Missing state file still recovers live OS firewall rules with their backend
+    al_file.write_text("[]", encoding="utf-8")
+    monkeypatch.setattr(responder, "_discover_owned_os_rules", lambda: {"93.184.216.146": ("cafebabe", "iptables")})
+    rec = responder.reconcile_persisted_blocks(path=state_file, dry_run=False)
+    assert rec["restored"] == ["93.184.216.146"]
+    saved = json.loads(state_file.read_text(encoding="utf-8"))
+    assert saved["blocks"]["93.184.216.146"]["backend"] == "iptables"
+
+def test_failed_rollback_retains_orphaned_recovery_record(tmp_path, monkeypatch):
+    state_file = tmp_path / "firewall_state.json"
+    monkeypatch.setattr(responder, "STATE_FILE", state_file)
+    monkeypatch.setattr(responder, "ALLOWLIST_FILE", tmp_path / "allowlist.json")
+    responder.reset_blocked_cache(clear_state_file=True)
+
+    class _FakeProc:
+        def __init__(self, rc):
+            self.returncode = rc
+
+    def _fake_run(cmd, **kw):
+        # First call applies rule (rc=0); rollback delete fails (rc=1)
+        return _FakeProc(1 if ("delete" in cmd or "-D" in cmd) else 0)
+
+    monkeypatch.setattr(responder.subprocess, "run", _fake_run)
+    monkeypatch.setattr(responder, "_save_state_unlocked", lambda path=None: (_ for _ in ()).throw(OSError("disk full")))
+
+    res = responder.block_ip("93.184.216.149", dry_run=False)
+    assert res.action == "ORPHANED_RULE"
+    assert any(b["ip"] == "93.184.216.149" for b in responder.get_active_blocks())

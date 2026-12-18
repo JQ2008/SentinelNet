@@ -39,7 +39,7 @@ _CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _STATE_LOCK = threading.Lock()
 _EVIDENCE_LOCK = threading.Lock()
 
-port_history: dict[str, deque[tuple[float, int]]] = defaultdict(deque)
+port_history: dict[tuple[str, str], deque[tuple[float, int]]] = defaultdict(deque)
 last_alerted: OrderedDict[tuple[str, str], float] = OrderedDict()
 # Maps ip -> {"mac": str, "status": "OBSERVED" | "TRUSTED" | "SPOOF_SUSPECT"}
 arp_table: dict[str, dict[str, str]] = {}
@@ -53,8 +53,10 @@ def sanitize_untrusted(text: object, max_len: int = 256) -> str:
 def reset_port_history(ip_str: str | None = None) -> None:
     with _STATE_LOCK:
         if ip_str:
-            port_history.pop(ip_str, None)
-            last_alerted.pop(("PORT_SCAN", ip_str), None)
+            for key in [k for k in port_history if k[0] == ip_str]:
+                port_history.pop(key, None)
+            for key in [k for k in last_alerted if k[0] == "PORT_SCAN" and k[1].startswith(f"{ip_str}->")]:
+                last_alerted.pop(key, None)
         else:
             port_history.clear()
             last_alerted.clear()
@@ -298,19 +300,23 @@ def write_alert(alert: dict) -> None:
             alert.get("source_ip", ""),
             alert.get("type", ""),
             context=str(alert.get("service", "")),
+            verified_source=bool(alert.get("verified_source", False)),
+            dst_ip=str(alert.get("target_ip", "")),
         )
         if chain:
             print(f"\033[95m[CRITICAL][INTRUSION_CHAIN]\033[0m {chain['source_ip']}: {chain['summary']}")
             logger.info(json.dumps(chain))
 
-def log_scan_alert(src_ip: str, ports_hit: list[int], simulated: bool = False) -> None:
+def log_scan_alert(src_ip: str, ports_hit: list[int], simulated: bool = False, dst_ip: str = "") -> None:
     clean_ip = sanitize_untrusted(src_ip, max_len=45)
+    clean_dst = sanitize_untrusted(dst_ip, max_len=45)
     alert = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "type": "PORT_SCAN",
         "severity": "MEDIUM",
         "service": "network-ids",
         "source_ip": clean_ip,
+        "target_ip": clean_dst or None,
         "unique_ports_count": len(ports_hit),
         "sample_ports": sorted(ports_hit)[:15],
         "simulated": bool(simulated),
@@ -451,7 +457,7 @@ def analyze_packet(pkt, simulated: bool = False) -> None:
         handle_dns(pkt, simulated=simulated)
         return
 
-    src_ip, _ = _extract_ip_endpoints(pkt)
+    src_ip, dst_ip = _extract_ip_endpoints(pkt)
     if not src_ip or TCP is None or not pkt.haslayer(TCP):
         return
 
@@ -462,11 +468,12 @@ def analyze_packet(pkt, simulated: bool = False) -> None:
 
     dst_port = int(tcp.dport)
     now = time.monotonic()
+    flow_key = (src_ip, dst_ip or "*")
 
     with _STATE_LOCK:
-        if src_ip not in port_history and len(port_history) >= MAX_TRACKED_IPS:
+        if flow_key not in port_history and len(port_history) >= MAX_TRACKED_IPS:
             port_history.pop(next(iter(port_history)))
-        history = port_history[src_ip]
+        history = port_history[flow_key]
         history.append((now, dst_port))
         while len(history) > MAX_EVENTS_PER_IP:
             history.popleft()
@@ -475,8 +482,8 @@ def analyze_packet(pkt, simulated: bool = False) -> None:
         unique_ports = {port for _, port in history}
 
     if len(unique_ports) >= SCAN_THRESHOLD:
-        if should_alert("PORT_SCAN", src_ip, now):
-            log_scan_alert(src_ip, list(unique_ports), simulated=simulated)
+        if should_alert("PORT_SCAN", f"{src_ip}->{dst_ip or '*'}", now):
+            log_scan_alert(src_ip, list(unique_ports), simulated=simulated, dst_ip=dst_ip or "")
 
 def start_sniffer(iface: str | list[str] | None = None, stop_event: threading.Event | None = None) -> None:
     if sniff is None:
