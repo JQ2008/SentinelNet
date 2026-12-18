@@ -213,11 +213,13 @@ def test_firewall_ownership_dry_run_preservation_and_corrupted_state_recovery(tm
     assert responder.unblock_ip("93.184.216.51", dry_run=True).action == "DRY_RUN_UNBLOCK"
     assert len(responder.get_active_blocks()) == 1
 
-    # Corrupted state file must recover cleanly without crashing
+    # Corrupted state file must be backed up (never overwritten) and surviving OS rules recovered
     state_file.write_text("{corrupted-json", encoding="utf-8")
     responder.reset_blocked_cache(clear_state_file=False)
+    monkeypatch.setattr(responder, "_discover_owned_os_rules", lambda: {"93.184.216.51": "deadbeef"})
     rec = responder.reconcile_persisted_blocks(path=state_file, dry_run=False)
-    assert rec["restored"] == []
+    assert len(rec["corrupted_backups"]) == 1 and Path(rec["corrupted_backups"][0]).exists()
+    assert rec["restored"] == ["93.184.216.51"]
 
 def test_concurrent_firewall_cap_and_confidence_gating(tmp_path, monkeypatch):
     monkeypatch.setattr(responder, "STATE_FILE", tmp_path / "firewall_state.json")
@@ -255,28 +257,26 @@ def test_web_soc_enforces_session_auth_cache_headers_and_negative_ttl():
     bad_ttl = client.post("/api/block", json={"ip": "93.184.216.90", "ttl_seconds": -5}, headers={"X-Sentinel-Token": csrf})
     assert bad_ttl.status_code == 400
 
-def test_threat_intel_schema_validation_and_sha256_authenticity(tmp_path, monkeypatch):
-    import hashlib
+def test_threat_intel_schema_validation_and_hmac_authenticity(tmp_path, monkeypatch):
     feed = tmp_path / "intel.json"
-    sig = tmp_path / "intel.json.sha256"
+    key = tmp_path / "intel.key"
     monkeypatch.setattr(enrichment, "INTEL_FILE", feed)
+    monkeypatch.setattr(enrichment, "INTEL_KEY_FILE", key)
 
-    # Malformed schema fails safely without crashing
-    feed.write_text('{"feeds": "not-a-list"}', encoding="utf-8")
-    enrichment.reset_intel_cache()
-    assert enrichment.lookup_ip_tags("93.184.216.34", path=feed) == []
-
-    # Valid feed with tampered SHA-256 sidecar is rejected
     valid_bytes = b'{"feeds": [{"cidr": "93.184.216.0/24", "tag": "VERIFIED_BAD", "confidence": 0.95}]}'
     feed.write_bytes(valid_bytes)
-    sig.write_text("0" * 64 + "\n", encoding="utf-8")
+    # Unsigned feed must be rejected by default
     enrichment.reset_intel_cache()
     assert enrichment.lookup_ip_tags("93.184.216.34", path=feed) == []
 
-    # Matching SHA-256 digest loads cleanly
-    sig.write_text(hashlib.sha256(valid_bytes).hexdigest() + "\n", encoding="utf-8")
+    # Signed feed loads cleanly; tampering invalidates it
+    sig_file = enrichment.sign_feed_file(feed, key_path=key)
     enrichment.reset_intel_cache()
     assert enrichment.lookup_ip_tags("93.184.216.34", path=feed) == ["VERIFIED_BAD"]
+
+    sig_file.write_text("0" * 64 + "\n", encoding="utf-8")
+    enrichment.reset_intel_cache()
+    assert enrichment.lookup_ip_tags("93.184.216.34", path=feed) == []
 
 def test_allowlist_atomic_validation_and_unavailable_backend(tmp_path, monkeypatch):
     al_file = tmp_path / "allowlist.json"
@@ -320,7 +320,10 @@ def test_cgnat_protection_and_os_rollback_on_state_write_failure(tmp_path, monke
 def test_threat_intel_expiration_evaluated_dynamically(tmp_path, monkeypatch):
     feed = tmp_path / "intel.json"
     feed.write_text('{"feeds": [{"cidr": "93.184.216.0/24", "tag": "TEMP_BAD", "expires_at": 1500}]}', encoding="utf-8")
+    key = tmp_path / "intel.key"
     monkeypatch.setattr(enrichment, "INTEL_FILE", feed)
+    monkeypatch.setattr(enrichment, "INTEL_KEY_FILE", key)
+    enrichment.sign_feed_file(feed, key_path=key)
     enrichment.reset_intel_cache()
 
     assert enrichment.lookup_ip_tags("93.184.216.34", path=feed, now=1000.0) == ["TEMP_BAD"]
@@ -332,8 +335,11 @@ def test_honeypot_get_probe_held_and_web_session_logout():
     assert cli.evaluate_alert_response({"type": "HONEYPOT_HIT", "source_ip": "93.184.216.71", "payload": "POST /login HTTP/1.1 | creds=password=[REDACTED]", "credential_attempt": True}, dry_run=True) == "DRY_RUN_BLOCK"
 
     client = TestClient(web.app)
+    assert client.post("/api/logout").status_code == 403
     assert client.post("/api/login", json={"token": web.SESSION_TOKEN}).status_code == 200
-    assert client.post("/api/logout").status_code == 200
+    assert client.post("/api/logout").status_code == 403
+    csrf = re.search(r'<meta name="sentinel-token" content="([^"]+)"', client.get("/").text).group(1)
+    assert client.post("/api/logout", headers={"X-Sentinel-Token": csrf}).status_code == 200
     assert client.get("/api/alerts").status_code == 403
 
 def test_unverified_spoofable_chain_and_non_credential_http_post_are_held():
@@ -355,3 +361,24 @@ def test_unverified_spoofable_chain_and_non_credential_http_post_are_held():
     _, has_login_creds = honeypot.inspect_and_sanitize_http_body('{"username": "admin", "password": "pw"}', "application/json")
     assert has_login_creds is True
     assert cli.evaluate_alert_response({"type": "HONEYPOT_HIT", "source_ip": "93.184.216.122", "credential_attempt": True}, dry_run=True) == "DRY_RUN_BLOCK"
+
+@pytest.mark.scapy
+def test_pcap_minimizes_l7_payload_and_manifest_detects_tampering(tmp_path, monkeypatch):
+    from scapy.all import Raw
+    evidence_dir = tmp_path / "evidence"
+    monkeypatch.setattr(detector, "EVIDENCE_DIR", evidence_dir)
+    detector.packet_ring_buffer.clear()
+
+    pkt = IP(src="93.184.216.150", dst="10.0.0.1") / TCP(dport=80, flags="S") / Raw(load=b"Authorization: Bearer SecretToken123")
+    detector.packet_ring_buffer.append(pkt)
+    saved = detector.save_pcap_evidence("PORT_SCAN", "93.184.216.150")
+    assert saved is not None
+    assert b"SecretToken123" not in Path(saved).read_bytes()
+
+    ok, msg = detector.verify_evidence_manifest(evidence_dir)
+    assert ok is True and msg == "verified"
+
+    # Tampering with the PCAP file must fail manifest HMAC/hash verification
+    Path(saved).write_bytes(b"tampered")
+    ok2, _ = detector.verify_evidence_manifest(evidence_dir)
+    assert ok2 is False

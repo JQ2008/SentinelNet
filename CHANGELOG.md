@@ -2,6 +2,12 @@
 
 All notable security, reliability, and feature updates to **SentinelNet** are documented in this file.
 
+## [v2.6.0] - 2026-12-18
+### Crash-Safe State Recovery, Payload Minimization & Signed Manifests
+- **Corrupted State Preservation & OS Rule Recovery (`src/responder.py`):** Backed up unreadable `firewall_state.json` files (`*.corrupt.<ts>`) instead of overwriting them with empty state, scanned live OS firewall rules for `SentinelNet:<rule_id>` ownership tags to recover orphaned blocks, and verified `ip6tables` availability before generating IPv6 rules.
+- **PCAP Payload Minimization & HMAC-Chained Manifests (`src/detector.py`):** Replaced L7 `Raw` payloads in PCAP captures with `[REDACTED_L7_PAYLOAD]` by default to prevent cleartext credential capture, and linked `manifest.jsonl` records via keyed HMAC-SHA256 hash chains (`verify_evidence_manifest()`).
+- **Cryptographic Threat-Intel Verification & CSRF-Protected Logout (`src/enrichment.py`, `src/web.py`):** Enforced keyed HMAC-SHA256 signatures (`data/threat_intel.json.sig`) rejecting unsigned feeds by default, required session + CSRF authentication on `POST /api/logout`, and centralized versioning via `src.__version__`.
+
 ## [v2.5.1] - 2026-12-18
 ### Handshake-Verified Intrusion Chains & Explicit Credential Detection
 - **Handshake-Verified Intrusion Chains (`src/correlator.py`, `src/cli.py`):** Tagged TCP-handshake-verified detections (`HONEYPOT_HIT`) with `verified_source=True` and required at least one handshake-verified stage before an `INTRUSION_CHAIN` can trigger automatic firewall blocking (`UNVERIFIED_CHAIN` hold for stateless DNS + SYN pairs).

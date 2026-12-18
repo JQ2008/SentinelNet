@@ -1,4 +1,4 @@
-# SentinelNet v2.5.1
+# SentinelNet v2.6.0
 
 [![SentinelNet CI](https://github.com)](https://github.com)
 
