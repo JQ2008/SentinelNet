@@ -2,6 +2,11 @@
 
 All notable security, reliability, and feature updates to **SentinelNet** are documented in this file.
 
+## [v2.5.1] - 2026-12-18
+### Handshake-Verified Intrusion Chains & Explicit Credential Detection
+- **Handshake-Verified Intrusion Chains (`src/correlator.py`, `src/cli.py`):** Tagged TCP-handshake-verified detections (`HONEYPOT_HIT`) with `verified_source=True` and required at least one handshake-verified stage before an `INTRUSION_CHAIN` can trigger automatic firewall blocking (`UNVERIFIED_CHAIN` hold for stateless DNS + SYN pairs).
+- **Explicit HTTP Credential Detection (`src/honeypot.py`, `src/cli.py`):** Replaced generic `creds=` POST labeling with field-level credential inspection (`inspect_and_sanitize_http_body`), setting `credential_attempt=True` only when actual authentication fields are submitted.
+
 ## [v2.5.0] - 2026-12-18
 ### Second-Pass Audit Hardening: Correlation Guardrails, Concurrency & Dynamic Threat-Intel Expiry
 - **Prevented ARP-to-Intrusion-Chain Auto-Block Bypass (`src/correlator.py`, `src/cli.py`):** Excluded `ARP_SPOOF` from multi-stage intrusion correlation and verified non-ARP stages before allowing `INTRUSION_CHAIN` auto-blocking.

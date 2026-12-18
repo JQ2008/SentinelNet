@@ -65,15 +65,34 @@ def _is_sensitive_key(key: str) -> bool:
         return True
     return False
 
-def _redact_json_obj(obj: object) -> object:
+def _is_credential_field(key: str) -> bool:
+    low = str(key or "").lower()
+    return _is_sensitive_key(low) or ("user" in low or "login" in low)
+
+def _redact_json_obj(obj: object) -> tuple[object, bool]:
     if isinstance(obj, dict):
-        return {
-            str(k): ("[REDACTED]" if _is_sensitive_key(str(k)) else _redact_json_obj(v))
-            for k, v in obj.items()
-        }
+        found = False
+        out = {}
+        for k, v in obj.items():
+            ks = str(k)
+            if _is_credential_field(ks):
+                found = True
+            if _is_sensitive_key(ks):
+                out[ks] = "[REDACTED]"
+            else:
+                rv, sub_found = _redact_json_obj(v)
+                out[ks] = rv
+                found = found or sub_found
+        return out, found
     if isinstance(obj, list):
-        return [_redact_json_obj(item) for item in obj]
-    return obj
+        found = False
+        out_list = []
+        for item in obj:
+            ri, sub_found = _redact_json_obj(item)
+            out_list.append(ri)
+            found = found or sub_found
+        return out_list, found
+    return obj, False
 
 def sanitize_request_line(request_line: str, log_raw: bool = LOG_RAW_CREDS) -> str:
     parts = request_line.split(" ")
@@ -90,36 +109,35 @@ def sanitize_request_line(request_line: str, log_raw: bool = LOG_RAW_CREDS) -> s
         clean_target = parsed.path
     return sanitize_payload(f"{method} {clean_target} {proto}", max_len=160)
 
-def sanitize_http_body(body: str, content_type: str = "", log_raw: bool = LOG_RAW_CREDS) -> str:
-    """Recursively redacts form, JSON, and multipart secrets; never logs unrecognized bodies verbatim."""
+def inspect_and_sanitize_http_body(body: str, content_type: str = "", log_raw: bool = LOG_RAW_CREDS) -> tuple[str, bool]:
     raw = body.strip()
     if not raw:
-        return ""
-    if log_raw:
-        return sanitize_payload(unquote_plus(raw))
-
+        return "", False
     ct = content_type.lower()
     if "application/json" in ct or raw.startswith("{") or raw.startswith("["):
         try:
             parsed = json.loads(raw)
-            return sanitize_payload(json.dumps(_redact_json_obj(parsed), separators=(",", ":")))
+            redacted_obj, has_creds = _redact_json_obj(parsed)
+            return (sanitize_payload(raw) if log_raw else sanitize_payload(json.dumps(redacted_obj, separators=(",", ":")))), has_creds
         except json.JSONDecodeError:
-            return "[REDACTED_MALFORMED_JSON]"
-
+            return "[REDACTED_MALFORMED_JSON]", False
     if "multipart/form-data" in ct:
         fields = re.findall(r'name="([^"]+)"\r?\n\r?\n([^\r\n-]*)', body)
         if not fields:
-            return "[REDACTED_MULTIPART_BODY]"
-        redacted = [(k, "[REDACTED]" if _is_sensitive_key(k) else v) for k, v in fields]
-        return sanitize_payload(unquote_plus(urlencode(redacted)))
-
+            return "[REDACTED_MULTIPART_BODY]", False
+        has_creds = any(_is_credential_field(k) for k, _ in fields)
+        redacted = fields if log_raw else [(k, "[REDACTED]" if _is_sensitive_key(k) else v) for k, v in fields]
+        return sanitize_payload(unquote_plus(urlencode(redacted))), has_creds
     if "application/x-www-form-urlencoded" in ct or ("=" in raw and "&" in raw) or "=" in raw:
         pairs = parse_qsl(raw, keep_blank_values=True)
         if pairs and all(k for k, _ in pairs):
-            redacted = [(k, "[REDACTED]" if _is_sensitive_key(k) else v) for k, v in pairs]
-            return sanitize_payload(unquote_plus(urlencode(redacted)))
+            has_creds = any(_is_credential_field(k) for k, _ in pairs)
+            redacted = pairs if log_raw else [(k, "[REDACTED]" if _is_sensitive_key(k) else v) for k, v in pairs]
+            return sanitize_payload(unquote_plus(urlencode(redacted))), has_creds
+    return "[REDACTED_UNPARSED_BODY]", False
 
-    return "[REDACTED_UNPARSED_BODY]"
+def sanitize_http_body(body: str, content_type: str = "", log_raw: bool = LOG_RAW_CREDS) -> str:
+    return inspect_and_sanitize_http_body(body, content_type=content_type, log_raw=log_raw)[0]
 
 def _get_alert_logger() -> logging.Logger:
     LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -143,7 +161,7 @@ def _get_alert_logger() -> logging.Logger:
             pass
     return logger
 
-def log_alert(service: str, client_ip: str, client_port: int, payload: str, simulated: bool = False) -> None:
+def log_alert(service: str, client_ip: str, client_port: int, payload: str, simulated: bool = False, credential_attempt: bool = False) -> None:
     clean_service = sanitize_payload(service, max_len=32)
     clean_ip = sanitize_payload(client_ip, max_len=45)
     clean_payload = sanitize_payload(payload, max_len=256)
@@ -155,6 +173,7 @@ def log_alert(service: str, client_ip: str, client_port: int, payload: str, simu
         "source_ip": clean_ip,
         "source_port": int(client_port),
         "payload": clean_payload,
+        "credential_attempt": bool(credential_attempt),
         "simulated": bool(simulated),
     })
     print(f"\033[91m[ALERT][{clean_service}]\033[0m Hit from {clean_ip}:{client_port} | Data: {clean_payload!r}")
@@ -162,7 +181,7 @@ def log_alert(service: str, client_ip: str, client_port: int, payload: str, simu
         logger = _get_alert_logger()
         logger.info(json.dumps(alert))
         if not simulated:
-            chain = correlator.record_tactic(clean_ip, "HONEYPOT_HIT", context=clean_service)
+            chain = correlator.record_tactic(clean_ip, "HONEYPOT_HIT", context=clean_service, verified_source=True)
             if chain:
                 print(f"\033[95m[CRITICAL][INTRUSION_CHAIN]\033[0m {clean_ip}: {chain['summary']}")
                 logger.info(json.dumps(chain))
@@ -235,7 +254,7 @@ def handle_telnet_client(conn: socket.socket, addr: tuple[str, int], log_raw: bo
         payload = "<telnet probe / timeout>"
     finally:
         conn.close()
-    log_alert("fake-telnet", client_ip, client_port, payload)
+    log_alert("fake-telnet", client_ip, client_port, payload, credential_attempt=("user=" in payload and "pass=" in payload))
 
 def handle_http_client(conn: socket.socket, addr: tuple[str, int], log_raw: bool = LOG_RAW_CREDS) -> None:
     client_ip, client_port = addr
@@ -243,18 +262,20 @@ def handle_http_client(conn: socket.socket, addr: tuple[str, int], log_raw: bool
     try:
         raw_line, headers, body = _read_bounded_http_request(conn)
         clean_line = sanitize_request_line(raw_line, log_raw=log_raw)
+        cred_attempt = False
         if raw_line.upper().startswith("POST "):
-            safe_body = sanitize_http_body(body, content_type=headers.get("content-type", ""), log_raw=log_raw)
-            payload = f"{clean_line} | creds={safe_body}"
+            safe_body, cred_attempt = inspect_and_sanitize_http_body(body, content_type=headers.get("content-type", ""), log_raw=log_raw)
+            payload = f"{clean_line} | {'creds' if cred_attempt else 'body'}={safe_body}"
             conn.sendall(HTTP_DENIED_PAGE)
         else:
             payload = clean_line
             conn.sendall(HTTP_LOGIN_PAGE)
     except OSError:
         payload = "<http probe / timeout>"
+        cred_attempt = False
     finally:
         conn.close()
-    log_alert("fake-http-admin", client_ip, client_port, payload)
+    log_alert("fake-http-admin", client_ip, client_port, payload, credential_attempt=cred_attempt)
 
 def _serve_tcp(host: str, port: int, handler, label: str, stop_event: threading.Event | None = None) -> None:
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)

@@ -1,4 +1,4 @@
-# SentinelNet v2.5.0
+# SentinelNet v2.5.1
 
 [![SentinelNet CI](https://github.com)](https://github.com)
 
@@ -31,7 +31,7 @@ python3 -m venv venv
 source venv/bin/activate
 pip install -r requirements.txt
 
-# Run the automated security & packet-synthesis test suite (19 tests, no root required)
+# Run the automated security & packet-synthesis test suite (20 tests, no root required)
 pytest -v
 
 # Start the unified CLI dashboard + Web SOC on loopback (safe dry-run mode)

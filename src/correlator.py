@@ -44,6 +44,7 @@ def record_tactic(
     tactic: str,
     now: float | None = None,
     context: str = "",
+    verified_source: bool = False,
 ) -> dict | None:
     """Correlates multi-stage tactics per IP while strictly excluding ARP_SPOOF so gateway IPs cannot be chain-blocked."""
     global _LAST_PRUNE
@@ -72,7 +73,8 @@ def record_tactic(
         for t in stale:
             del tactics[t]
 
-        tactics[clean_tactic] = {"ts": ts, "context": clean_ctx}
+        prev_ver = bool(tactics.get(clean_tactic, {}).get("verified", False))
+        tactics[clean_tactic] = {"ts": ts, "context": clean_ctx, "verified": bool(verified_source or prev_ver)}
         if len(tactics) < 2:
             return None
 
@@ -87,8 +89,10 @@ def record_tactic(
         ordered = sorted(tactics.items(), key=lambda item: item[1]["ts"])
         ordered_stages = [t for t, _ in ordered]
         contexts = sorted({m["context"] for _, m in ordered if m.get("context")})
+        has_verified = any(bool(m.get("verified")) for _, m in ordered)
 
     return {
+        "verified_source": has_verified,
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "type": "INTRUSION_CHAIN",
         "severity": "CRITICAL",

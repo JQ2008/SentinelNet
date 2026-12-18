@@ -329,9 +329,29 @@ def test_threat_intel_expiration_evaluated_dynamically(tmp_path, monkeypatch):
 def test_honeypot_get_probe_held_and_web_session_logout():
     cli.reset_response_state()
     assert cli.evaluate_alert_response({"type": "HONEYPOT_HIT", "source_ip": "93.184.216.70", "payload": "GET / HTTP/1.1"}, dry_run=True) == "CONFIDENCE_HOLD"
-    assert cli.evaluate_alert_response({"type": "HONEYPOT_HIT", "source_ip": "93.184.216.71", "payload": "POST /login HTTP/1.1 | creds=password=[REDACTED]"}, dry_run=True) == "DRY_RUN_BLOCK"
+    assert cli.evaluate_alert_response({"type": "HONEYPOT_HIT", "source_ip": "93.184.216.71", "payload": "POST /login HTTP/1.1 | creds=password=[REDACTED]", "credential_attempt": True}, dry_run=True) == "DRY_RUN_BLOCK"
 
     client = TestClient(web.app)
     assert client.post("/api/login", json={"token": web.SESSION_TOKEN}).status_code == 200
     assert client.post("/api/logout").status_code == 200
     assert client.get("/api/alerts").status_code == 403
+
+def test_unverified_spoofable_chain_and_non_credential_http_post_are_held():
+    correlator.reset_correlator()
+    cli.reset_response_state()
+
+    # Stateless DNS + SYN scan without TCP handshake cannot auto-block via chain
+    assert correlator.record_tactic("93.184.216.120", "DNS_TUNNEL", verified_source=False) is None
+    chain = correlator.record_tactic("93.184.216.120", "PORT_SCAN", verified_source=False)
+    assert chain is not None and chain["verified_source"] is False
+    assert cli.evaluate_alert_response(chain, dry_run=True) == "UNVERIFIED_CHAIN"
+
+    # Non-credential HTTP POST must not be treated as a credential attempt
+    sanitized, has_creds = honeypot.inspect_and_sanitize_http_body('{"ping": 1}', "application/json")
+    assert has_creds is False
+    assert cli.evaluate_alert_response({"type": "HONEYPOT_HIT", "source_ip": "93.184.216.121", "payload": f"POST /health HTTP/1.1 | body={sanitized}", "credential_attempt": has_creds}, dry_run=True) == "CONFIDENCE_HOLD"
+
+    # Actual credential submission sets credential_attempt=True and qualifies
+    _, has_login_creds = honeypot.inspect_and_sanitize_http_body('{"username": "admin", "password": "pw"}', "application/json")
+    assert has_login_creds is True
+    assert cli.evaluate_alert_response({"type": "HONEYPOT_HIT", "source_ip": "93.184.216.122", "credential_attempt": True}, dry_run=True) == "DRY_RUN_BLOCK"

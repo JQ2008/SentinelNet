@@ -88,14 +88,16 @@ def is_high_confidence_for_autoblock(alert: dict, now: float | None = None) -> t
         return False, "ARP_INVESTIGATE"
 
     if atype == "INTRUSION_CHAIN":
-        stages = [str(s).upper() for s in alert.get("stages", []) if str(s).upper() not in ("ARP_SPOOF", "INTRUSION_CHAIN")]
-        if len(set(stages)) >= 2:
+        raw_stages = [str(s).upper() for s in alert.get("stages", [])]
+        if "ARP_SPOOF" in raw_stages:
+            return False, "ARP_INVESTIGATE"
+        stages = [s for s in raw_stages if s != "INTRUSION_CHAIN"]
+        if len(set(stages)) >= 2 and alert.get("verified_source") is True:
             return True, "INTRUSION_CHAIN"
-        return False, "ARP_INVESTIGATE"
+        return False, "UNVERIFIED_CHAIN"
 
     if atype == "HONEYPOT_HIT":
-        payload = str(alert.get("payload", "")).strip()
-        is_cred_attempt = ("creds=" in payload) or ("user=" in payload and "pass=" in payload)
+        is_cred_attempt = alert.get("credential_attempt") is True
         hits = _record_corroboration(f"HP:{src_ip}", ts)
         if is_cred_attempt or hits >= REQUIRED_HONEYPOT_CORROBORATIONS:
             return True, "CORROBORATED_HONEYPOT"
