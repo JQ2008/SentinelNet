@@ -64,3 +64,16 @@ All notable security, reliability, and feature updates to **SentinelNet** are do
 ## [v2.0.0] - 2026-12-17
 ### Initial Security & Architecture Release
 - Event-driven firewall watcher, per-session block deduplication, shared IP allowlisting, default credential redaction (`[REDACTED]`), per-label Shannon entropy DNS tunneling detection, source-filtered `.pcap` evidence captures, and localhost-bound SSH/HTTP/Telnet protocol emulators.
+
+## [2.9.1] - 2026-12-18
+
+### Security & Integrity
+- Added lock-protected SHA-256 hash chaining (`prev_hash` and `entry_hash`) to `ADMIN_AUDIT_FILE` writes in `src/web.py`, along with `verify_admin_audit_chain()` to detect payload tampering, broken links, or malformed JSON lines while preserving `OSError` surfacing on write failures.
+- Added bounded `limit` (`1..1000`) and `offset` (`>= 0`) FastAPI `Query` validation to `/api/alerts` and `/api/report` in `src/web.py`, returning `total_matching`, `offset`, `limit`, and `has_more` metadata to prevent unbounded response payloads.
+
+### Fixed
+- Ensured `/api/alerts` returns the paginated `paged_alerts` slice rather than an unpaged alert list when pagination parameters are supplied.
+
+### Tests
+- Added `test_admin_audit_chain_verifies_and_detects_tampering` and `test_alerts_and_report_pagination_bounds` in `tests/test_security.py` covering tamper detection, offset-past-end handling, report count preservation, and HTTP `422` validation on out-of-range query parameters.
+
