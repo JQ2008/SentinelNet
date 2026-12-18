@@ -1,6 +1,6 @@
 {
   "feeds": [
-    {"cidr": "198.51.100.0/24", "tag": "KNOWN_SCANNER_NET"},
-    {"cidr": "203.0.113.0/24", "tag": "KNOWN_C2_NET"}
+    {"cidr": "198.51.100.0/24", "tag": "KNOWN_SCANNER_NET", "confidence": 0.9, "source": "local-lab-feed"},
+    {"cidr": "203.0.113.0/24", "tag": "KNOWN_C2_NET", "confidence": 0.95, "source": "local-lab-feed"}
   ]
 }

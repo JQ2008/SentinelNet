@@ -1,12 +1,13 @@
 import argparse
 import json
+import os
 import platform
 import re
 import signal
 import sys
 import threading
 import time
-from collections import defaultdict, deque
+from collections import OrderedDict, deque
 from pathlib import Path
 from rich.console import Console
 from rich.live import Live
@@ -17,16 +18,42 @@ from src import detector, honeypot, responder
 
 console = Console()
 LOG_FILE = Path("logs/alerts.jsonl")
-_RESPONSE_STATUS: dict[str, str] = {}
-_DETECTION_HISTORY: dict[str, deque[float]] = defaultdict(deque)
+TOKEN_FILE = Path("logs/.session_token")
 _CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
+MAX_TRACKED_RESPONSES = 2000
+MAX_EVENTS_PER_SOURCE = 32
 CORROBORATION_WINDOW = 600.0
 REQUIRED_SCAN_CORROBORATIONS = 2
+REQUIRED_HONEYPOT_CORROBORATIONS = 2
+
+_RESPONSE_STATUS: OrderedDict[str, str] = OrderedDict()
+_DETECTION_HISTORY: OrderedDict[str, deque[float]] = OrderedDict()
 
 def reset_response_state() -> None:
     _RESPONSE_STATUS.clear()
     _DETECTION_HISTORY.clear()
+
+def _set_response_status(ip_str: str, status: str) -> None:
+    if ip_str in _RESPONSE_STATUS:
+        _RESPONSE_STATUS.move_to_end(ip_str)
+    _RESPONSE_STATUS[ip_str] = status
+    while len(_RESPONSE_STATUS) > MAX_TRACKED_RESPONSES:
+        _RESPONSE_STATUS.popitem(last=False)
+
+def _record_corroboration(key: str, ts: float) -> int:
+    dq = _DETECTION_HISTORY.get(key)
+    if dq is None:
+        while len(_DETECTION_HISTORY) >= MAX_TRACKED_RESPONSES:
+            _DETECTION_HISTORY.popitem(last=False)
+        dq = deque(maxlen=MAX_EVENTS_PER_SOURCE)
+        _DETECTION_HISTORY[key] = dq
+    else:
+        _DETECTION_HISTORY.move_to_end(key)
+    dq.append(ts)
+    while dq and (ts - dq[0]) > CORROBORATION_WINDOW:
+        dq.popleft()
+    return len(dq)
 
 def sanitize_display(value: object, max_len: int = 80) -> str:
     cleaned = _CTRL_CHARS_RE.sub("", str(value or ""))
@@ -41,13 +68,18 @@ def load_recent_alerts(limit: int = 12) -> list[dict]:
     alerts = []
     for line in lines[-limit:]:
         try:
-            alerts.append(json.loads(line))
+            obj = json.loads(line)
+            if isinstance(obj, dict):
+                alerts.append(obj)
         except json.JSONDecodeError:
             continue
     return list(reversed(alerts))
 
 def is_high_confidence_for_autoblock(alert: dict, now: float | None = None) -> tuple[bool, str]:
-    """Prevents single spoofed UDP/SYN packets from triggering automatic firewall rules."""
+    """Policy gate requiring corroborated or high-confidence evidence before firewall blocking."""
+    if alert.get("simulated"):
+        return False, "SIMULATED_ONLY"
+
     atype = str(alert.get("type", "")).strip().upper()
     src_ip = str(alert.get("source_ip", "")).strip()
     ts = time.monotonic() if now is None else now
@@ -55,21 +87,23 @@ def is_high_confidence_for_autoblock(alert: dict, now: float | None = None) -> t
     if atype == "ARP_SPOOF" or alert.get("auto_block") is False:
         return False, "ARP_INVESTIGATE"
 
-    if atype in ("HONEYPOT_HIT", "INTRUSION_CHAIN"):
-        return True, "HIGH_CONFIDENCE"
+    if atype == "INTRUSION_CHAIN":
+        return True, "INTRUSION_CHAIN"
 
-    if alert.get("known_bad") is True:
-        return True, "THREAT_INTEL_CONFIRMED"
+    if atype == "HONEYPOT_HIT":
+        payload = str(alert.get("payload", "")).strip()
+        has_active_payload = payload not in ("", "<empty>", "<no payload / timeout>", "<http probe / timeout>", "<telnet probe / timeout>")
+        hits = _record_corroboration(f"HP:{src_ip}", ts)
+        if has_active_payload or hits >= REQUIRED_HONEYPOT_CORROBORATIONS:
+            return True, "CORROBORATED_HONEYPOT"
+        return False, "CONFIDENCE_HOLD"
 
     if atype == "DNS_TUNNEL":
         return False, "CONFIDENCE_HOLD"
 
     if atype == "PORT_SCAN":
-        history = _DETECTION_HISTORY[src_ip]
-        history.append(ts)
-        while history and (ts - history[0]) > CORROBORATION_WINDOW:
-            history.popleft()
-        if len(history) >= REQUIRED_SCAN_CORROBORATIONS:
+        hits = _record_corroboration(f"SCAN:{src_ip}", ts)
+        if hits >= REQUIRED_SCAN_CORROBORATIONS or (alert.get("known_bad") is True and hits >= 1):
             return True, "CORROBORATED_SCAN"
         return False, "CONFIDENCE_HOLD"
 
@@ -79,6 +113,7 @@ def evaluate_alert_response(
     alert: dict,
     dry_run: bool,
     ttl_seconds: int = responder.DEFAULT_BLOCK_TTL,
+    allow_private: bool = False,
     now: float | None = None,
 ) -> str | None:
     src_ip = str(alert.get("source_ip", "")).strip()
@@ -87,7 +122,7 @@ def evaluate_alert_response(
 
     eligible, hold_reason = is_high_confidence_for_autoblock(alert, now=now)
     if not eligible:
-        _RESPONSE_STATUS[src_ip] = hold_reason
+        _set_response_status(src_ip, hold_reason)
         return hold_reason
 
     shared_allowlist = responder.load_allowlist()
@@ -95,40 +130,65 @@ def evaluate_alert_response(
         src_ip,
         dry_run=dry_run,
         allowlist=shared_allowlist,
+        allow_private=allow_private,
         ttl_seconds=ttl_seconds,
     )
-    _RESPONSE_STATUS[src_ip] = res.action
+    _set_response_status(src_ip, res.action)
     return res.action
 
 def process_new_alerts(
     dry_run: bool,
     stop_event: threading.Event,
     ttl_seconds: int = responder.DEFAULT_BLOCK_TTL,
+    allow_private: bool = False,
 ) -> None:
+    """Rotation-aware alert tailer that tracks inode & truncation changes across RotatingFileHandler rollovers."""
     LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
     LOG_FILE.touch(exist_ok=True)
-    with LOG_FILE.open("r", encoding="utf-8") as f:
-        f.seek(0, 2)
+
+    f = LOG_FILE.open("r", encoding="utf-8")
+    f.seek(0, 2)
+    current_inode = os.fstat(f.fileno()).st_ino
+
+    try:
         while not stop_event.is_set():
             line = f.readline()
-            if not line:
-                time.sleep(0.25)
+            if line:
+                try:
+                    alert = json.loads(line)
+                    if isinstance(alert, dict):
+                        evaluate_alert_response(
+                            alert,
+                            dry_run=dry_run,
+                            ttl_seconds=ttl_seconds,
+                            allow_private=allow_private,
+                        )
+                except json.JSONDecodeError:
+                    pass
                 continue
+
             try:
-                alert = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            evaluate_alert_response(alert, dry_run=dry_run, ttl_seconds=ttl_seconds)
+                st = LOG_FILE.stat()
+                if st.st_ino != current_inode or st.st_size < f.tell():
+                    f.close()
+                    f = LOG_FILE.open("r", encoding="utf-8")
+                    current_inode = os.fstat(f.fileno()).st_ino
+                    continue
+            except OSError:
+                pass
+            stop_event.wait(0.25)
+    finally:
+        f.close()
 
 def ttl_reaper_loop(stop_event: threading.Event) -> None:
     while not stop_event.is_set():
         unblocked = responder.reap_expired_blocks()
         for ip in unblocked:
-            _RESPONSE_STATUS[ip] = "EXPIRED_UNBLOCKED"
+            _set_response_status(ip, "EXPIRED_UNBLOCKED")
         stop_event.wait(2.0)
 
 def build_dashboard(
-    iface: str,
+    iface: str | None,
     port: int,
     dry_run: bool,
     honeypot_host: str,
@@ -140,6 +200,9 @@ def build_dashboard(
         if dry_run
         else f"[red]ACTIVE BLOCKING ({rich_escape(backend)})[/red]"
     )
+    sniffer_state = detector.SNIFFER_STATUS.get("state", "UNKNOWN")
+    sniffer_color = "green" if sniffer_state == "RUNNING" else "red"
+
     table = Table(expand=True, border_style="cyan")
     table.add_column("Timestamp (UTC)", style="dim", width=20)
     table.add_column("Type", style="bold red", width=15)
@@ -167,7 +230,7 @@ def build_dashboard(
         elif raw_type == "ARP_SPOOF":
             orig = sanitize_display(alert.get("original_mac", "?"), max_len=24)
             spoof = sanitize_display(alert.get("spoofed_mac", "?"), max_len=24)
-            details = f"MAC changed: {orig} -> {spoof}"
+            details = f"MAC conflict: pinned {orig} vs {spoof}"
         elif raw_type == "DNS_TUNNEL":
             q = sanitize_display(alert.get("query", ""), max_len=34)
             details = f"Entropy {alert.get('entropy')} bits | {q}"
@@ -182,7 +245,9 @@ def build_dashboard(
         if alert.get("pcap_evidence"):
             details += " [cyan](PCAP saved)[/cyan]"
 
-        if raw_ip in active_ttl:
+        if alert.get("simulated"):
+            status = "SIMULATED_ONLY"
+        elif raw_ip in active_ttl:
             rem = active_ttl[raw_ip]
             status = f"BLOCKED ({max(1, rem // 60)}m)" if rem is not None else "BLOCKED (PERM)"
         elif raw_ip in _RESPONSE_STATUS:
@@ -195,11 +260,21 @@ def build_dashboard(
         table.add_row(ts, atype, src_ip, details, status)
 
     header = (
-        f"Interface: [bold cyan]{rich_escape(iface or 'auto')}[/bold cyan] | "
+        f"Interface: [bold cyan]{rich_escape(str(iface or 'auto'))}[/bold cyan] "
+        f"([{sniffer_color}]{rich_escape(sniffer_state)}[/{sniffer_color}]) | "
         f"Decoys ({rich_escape(honeypot_host)}): [bold cyan]SSH:{port} HTTP:8080 Telnet:2323[/bold cyan] | "
         f"Defense: {mode_label}"
     )
-    return Panel(table, title="[bold green]SentinelNet v2.3 — IDS, Deception & Forensics[/bold green]", subtitle=header)
+    return Panel(table, title="[bold green]SentinelNet v2.4 — IDS, Deception & Forensics[/bold green]", subtitle=header)
+
+def _has_firewall_privileges() -> bool:
+    if platform.system().lower() == "windows":
+        try:
+            import ctypes
+            return bool(ctypes.windll.shell32.IsUserAnAdmin())
+        except Exception:
+            return False
+    return hasattr(os, "geteuid") and os.geteuid() == 0
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="SentinelNet Local IDS & Honeypot Daemon")
@@ -209,6 +284,7 @@ def main() -> None:
     parser.add_argument("--expose-lan", action="store_true", help="Bind honeypots to 0.0.0.0 across all interfaces (use only on trusted lab networks)")
     parser.add_argument("--honeypot-port", type=int, default=2222, help="Decoy SSH port (default: 2222)")
     parser.add_argument("--active-block", action="store_true", help="Enable live OS firewall blocking (off by default)")
+    parser.add_argument("--allow-private-block", action="store_true", help="Allow active firewall blocking of RFC1918 private LAN IPs")
     parser.add_argument("--block-ttl", type=int, default=responder.DEFAULT_BLOCK_TTL, help="Auto-unblock TTL in seconds (default: 900; 0 = permanent)")
     parser.add_argument("--cleanup-on-exit", action="store_true", help="Remove session firewall rules when exiting")
     parser.add_argument("--web", action="store_true", help="Start local FastAPI Web SOC UI on port 8000")
@@ -220,15 +296,19 @@ def main() -> None:
 
     dry_run = not args.active_block
     backend_key, backend_label = responder.resolve_firewall_backend()
-    if not dry_run and backend_key is None:
-        console.print("[bold red][!] ERROR: --active-block requested, but no supported firewall backend (netsh, ufw, iptables) was found.[/bold red]")
-        sys.exit(2)
+    if not dry_run:
+        if backend_key is None:
+            console.print("[bold red][!] ERROR: --active-block requested, but no supported firewall backend (netsh, ufw, iptables) was found.[/bold red]")
+            sys.exit(2)
+        if not _has_firewall_privileges():
+            console.print("[bold red][!] ERROR: --active-block requires root (sudo) on Linux or Administrator privileges on Windows.[/bold red]")
+            sys.exit(2)
 
     reconciled = responder.reconcile_persisted_blocks(dry_run=dry_run)
-    if reconciled["restored"] or reconciled["expired"]:
+    if reconciled["restored"] or reconciled["expired"] or reconciled["retained"]:
         console.print(
             f"[bold cyan][*] Reconciled firewall state: {len(reconciled['restored'])} active, "
-            f"{len(reconciled['expired'])} expired/reaped.[/bold cyan]"
+            f"{len(reconciled['expired'])} expired/reaped, {len(reconciled['retained'])} retained.[/bold cyan]"
         )
 
     bind_host = "0.0.0.0" if args.expose_lan else args.honeypot_host
@@ -240,10 +320,17 @@ def main() -> None:
     if hasattr(signal, "SIGTERM"):
         signal.signal(signal.SIGTERM, lambda *_: stop_event.set())
 
-    threading.Thread(target=process_new_alerts, args=(dry_run, stop_event, args.block_ttl), daemon=True).start()
-    threading.Thread(target=ttl_reaper_loop, args=(stop_event,), daemon=True).start()
-    honeypot.start_all_honeypots(host=bind_host, ssh_port=args.honeypot_port)
-    threading.Thread(target=detector.start_sniffer, args=(args.iface,), daemon=True).start()
+    watcher_t = threading.Thread(
+        target=process_new_alerts,
+        args=(dry_run, stop_event, args.block_ttl, args.allow_private_block),
+        daemon=True,
+    )
+    watcher_t.start()
+    reaper_t = threading.Thread(target=ttl_reaper_loop, args=(stop_event,), daemon=True)
+    reaper_t.start()
+    honeypot.start_all_honeypots(host=bind_host, ssh_port=args.honeypot_port, stop_event=stop_event)
+    sniffer_t = threading.Thread(target=detector.start_sniffer, args=(args.iface, stop_event), daemon=True)
+    sniffer_t.start()
 
     if args.web:
         import uvicorn
@@ -251,7 +338,13 @@ def main() -> None:
         from src.web import SESSION_TOKEN, app as web_app
         web_mod.ACTIVE_BLOCK_MODE = not dry_run
         web_mod.BLOCK_TTL_SECONDS = args.block_ttl
-        console.print(f"[bold cyan][*] Web SOC listening on http://127.0.0.1:8000 (Token: {SESSION_TOKEN})[/bold cyan]")
+        TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
+        TOKEN_FILE.write_text(SESSION_TOKEN + "\n", encoding="utf-8")
+        try:
+            os.chmod(TOKEN_FILE, 0o600)
+        except OSError:
+            pass
+        console.print(f"[bold cyan][*] Web SOC listening on http://127.0.0.1:8000 (Startup token written to {TOKEN_FILE})[/bold cyan]")
         threading.Thread(
             target=uvicorn.run,
             kwargs={"app": web_app, "host": "127.0.0.1", "port": 8000, "log_level": "error"},
@@ -265,81 +358,13 @@ def main() -> None:
                 live.update(build_dashboard(args.iface, args.honeypot_port, dry_run, bind_host, backend_label))
     finally:
         stop_event.set()
+        honeypot.stop_all_honeypots()
+        sniffer_t.join(timeout=2.0)
         if args.cleanup_on_exit and not dry_run:
-            removed = responder.cleanup_session_blocks()
-            console.print(f"[bold cyan][*] Removed {removed} session firewall rule(s).[/bold cyan]")
-        console.print("\n[bold yellow][*] SentinelNet stopped cleanly.[/bold yellow]")
-
-if __name__ == "__main__":
-    main()
-
-def main() -> None:
-    parser = argparse.ArgumentParser(description="SentinelNet Local IDS & Honeypot Daemon")
-    default_iface = None if platform.system() == "Windows" else "lo"
-    parser.add_argument("--iface", default=default_iface, help="Network interface to sniff (default: lo on Linux, auto on Windows)")
-    parser.add_argument("--honeypot-host", default="127.0.0.1", help="Bind address for honeypots (default: 127.0.0.1)")
-    parser.add_argument("--expose-lan", action="store_true", help="Bind honeypots to 0.0.0.0 across all interfaces (use only on trusted lab networks)")
-    parser.add_argument("--honeypot-port", type=int, default=2222, help="Decoy SSH port (default: 2222)")
-    parser.add_argument("--active-block", action="store_true", help="Enable live OS firewall blocking (off by default)")
-    parser.add_argument("--block-ttl", type=int, default=responder.DEFAULT_BLOCK_TTL, help="Auto-unblock TTL in seconds (default: 900; 0 = permanent)")
-    parser.add_argument("--cleanup-on-exit", action="store_true", help="Remove session firewall rules when exiting")
-    parser.add_argument("--web", action="store_true", help="Start local FastAPI Web SOC UI on port 8000")
-    args = parser.parse_args()
-
-    if args.block_ttl < 0:
-        console.print("[bold red][!] ERROR: --block-ttl must be >= 0 (use 0 for permanent session blocks).[/bold red]")
-        sys.exit(2)
-
-    dry_run = not args.active_block
-    backend_key, backend_label = responder.resolve_firewall_backend()
-    if not dry_run and backend_key is None:
-        console.print("[bold red][!] ERROR: --active-block requested, but no supported firewall backend (netsh, ufw, iptables) was found.[/bold red]")
-        sys.exit(2)
-
-    reconciled = responder.reconcile_persisted_blocks(dry_run=dry_run)
-    if reconciled["restored"] or reconciled["expired"]:
-        console.print(
-            f"[bold cyan][*] Reconciled firewall state: {len(reconciled['restored'])} active, "
-            f"{len(reconciled['expired'])} expired/reaped.[/bold cyan]"
-        )
-
-    bind_host = "0.0.0.0" if args.expose_lan else args.honeypot_host
-    if bind_host == "0.0.0.0":
-        console.print("[bold yellow][!] WARNING: Honeypots bound to 0.0.0.0 (all interfaces). Ensure network isolation.[/bold yellow]")
-
-    stop_event = threading.Event()
-    signal.signal(signal.SIGINT, lambda *_: stop_event.set())
-    if hasattr(signal, "SIGTERM"):
-        signal.signal(signal.SIGTERM, lambda *_: stop_event.set())
-
-    threading.Thread(target=process_new_alerts, args=(dry_run, stop_event, args.block_ttl), daemon=True).start()
-    threading.Thread(target=ttl_reaper_loop, args=(stop_event,), daemon=True).start()
-    honeypot.start_all_honeypots(host=bind_host, ssh_port=args.honeypot_port)
-    threading.Thread(target=detector.start_sniffer, args=(args.iface,), daemon=True).start()
-
-    if args.web:
-        import uvicorn
-        import src.web as web_mod
-        from src.web import SESSION_TOKEN, app as web_app
-        web_mod.ACTIVE_BLOCK_MODE = not dry_run
-        web_mod.BLOCK_TTL_SECONDS = args.block_ttl
-        console.print(f"[bold cyan][*] Web SOC listening on http://127.0.0.1:8000 (Token: {SESSION_TOKEN})[/bold cyan]")
-        threading.Thread(
-            target=uvicorn.run,
-            kwargs={"app": web_app, "host": "127.0.0.1", "port": 8000, "log_level": "error"},
-            daemon=True,
-        ).start()
-
-    try:
-        with Live(build_dashboard(args.iface, args.honeypot_port, dry_run, bind_host, backend_label), refresh_per_second=2, console=console) as live:
-            while not stop_event.is_set():
-                time.sleep(0.5)
-                live.update(build_dashboard(args.iface, args.honeypot_port, dry_run, bind_host, backend_label))
-    finally:
-        stop_event.set()
-        if args.cleanup_on_exit and not dry_run:
-            removed = responder.cleanup_session_blocks()
-            console.print(f"[bold cyan][*] Removed {removed} session firewall rule(s).[/bold cyan]")
+            report = responder.cleanup_session_blocks()
+            console.print(
+                f"[bold cyan][*] Cleanup complete: {len(report['removed'])} removed, {len(report['failed'])} failed.[/bold cyan]"
+            )
         console.print("\n[bold yellow][*] SentinelNet stopped cleanly.[/bold yellow]")
 
 if __name__ == "__main__":
