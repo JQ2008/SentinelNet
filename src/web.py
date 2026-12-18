@@ -16,7 +16,7 @@ try:
 except ImportError:
     IP = TCP = UDP = DNS = DNSQR = None
 
-from src import detector, honeypot, responder
+from src import __version__, detector, honeypot, responder
 
 LOG_FILE = Path("logs/alerts.jsonl")
 TEMPLATE_FILE = Path(__file__).parent / "dashboard.html"
@@ -193,7 +193,8 @@ def login(payload: LoginRequest, request: Request, response: Response):
     return {"status": "authenticated"}
 
 @app.post("/api/logout")
-def logout(response: Response, sentinel_session: str | None = Cookie(default=None)):
+def logout(response: Response, x_sentinel_token: str | None = Header(default=None), sentinel_session: str | None = Cookie(default=None)):
+    verify_auth(x_sentinel_token, sentinel_session, require_csrf_for_cookie=True)
     if sentinel_session:
         with _RATE_LOCK:
             _SESSIONS.pop(sentinel_session, None)
@@ -323,7 +324,7 @@ def export_report(x_sentinel_token: str | None = Header(default=None), sentinel_
     prod = [a for a in alerts if not a.get("simulated")]
     sim = [a for a in alerts if a.get("simulated")]
     return JSONResponse(
-        content={"project": "SentinelNet v2.5.0", "production_alert_count": len(prod), "simulated_alert_count": len(sim), "corrupted_lines": corrupted_lines, "incidents": prod, "simulations": sim},
+        content={"project": f"SentinelNet v{__version__}", "production_alert_count": len(prod), "simulated_alert_count": len(sim), "corrupted_lines": corrupted_lines, "incidents": prod, "simulations": sim},
         headers={"Content-Disposition": "attachment; filename=sentinelnet_incident_report.json"},
     )
 

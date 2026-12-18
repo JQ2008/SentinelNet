@@ -1,11 +1,15 @@
 import hashlib
+import hmac
 import ipaddress
 import json
+import secrets
 import threading
 import time
 from pathlib import Path
 
 INTEL_FILE = Path("data/threat_intel.json")
+INTEL_KEY_FILE = Path("data/.intel_signing.key")
+ALLOW_UNSIGNED_FEEDS = False
 _LOCK = threading.Lock()
 _CACHE_KEY: tuple[str, int, int, str] | None = None
 _PARSED_FEEDS: list[dict] = []
@@ -16,18 +20,29 @@ def reset_intel_cache() -> None:
         _CACHE_KEY = None
         _PARSED_FEEDS = []
 
-def verify_feed_authenticity(target: Path) -> tuple[bool, str]:
-    sig_file = Path(f"{target}.sha256")
-    if not sig_file.exists():
-        return True, "unsigned"
+def sign_feed_file(target: Path, key_path: Path | None = None) -> Path:
+    kf = key_path or INTEL_KEY_FILE
+    if not kf.exists():
+        kf.parent.mkdir(parents=True, exist_ok=True)
+        kf.write_bytes(secrets.token_bytes(32))
+    sig = hmac.new(kf.read_bytes(), target.read_bytes(), hashlib.sha256).hexdigest()
+    sig_file = Path(f"{target}.sig")
+    sig_file.write_text(sig + "\n", encoding="utf-8")
+    return sig_file
+
+def verify_feed_authenticity(target: Path, key_path: Path | None = None) -> tuple[bool, str]:
+    sig_file = Path(f"{target}.sig")
+    kf = key_path or INTEL_KEY_FILE
+    if not sig_file.exists() or not kf.exists():
+        return (True, "unsigned") if ALLOW_UNSIGNED_FEEDS else (False, "unsigned_rejected")
     try:
         expected = sig_file.read_text(encoding="utf-8").strip().split()[0].lower()
-        actual = hashlib.sha256(target.read_bytes()).hexdigest().lower()
-        if len(expected) != 64 or expected != actual:
-            return False, "sha256_mismatch"
-        return True, "sha256_verified"
+        actual = hmac.new(kf.read_bytes(), target.read_bytes(), hashlib.sha256).hexdigest().lower()
+        if len(expected) != 64 or not hmac.compare_digest(expected, actual):
+            return False, "signature_mismatch"
+        return True, "hmac_verified"
     except (OSError, IndexError):
-        return False, "sha256_read_error"
+        return False, "signature_read_error"
 
 def _load_feeds(path: Path | None = None) -> tuple[list[dict], str]:
     global _CACHE_KEY, _PARSED_FEEDS
@@ -121,7 +136,7 @@ def enrich_alert(alert: dict, path: Path | None = None, now: float | None = None
     matches = lookup_ip_matches(src_ip, path=path, now=now)
     if matches:
         max_conf = max(m["confidence"] for m in matches)
-        verified = any(m["trust"] == "sha256_verified" for m in matches)
+        verified = any(m["trust"] == "hmac_verified" for m in matches)
         alert["intel_tags"] = [m["tag"] for m in matches]
         alert["intel_confidence"] = round(max_conf, 2)
         alert["intel_verified"] = verified

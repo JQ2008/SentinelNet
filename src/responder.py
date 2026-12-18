@@ -260,7 +260,10 @@ def is_safe_to_block(
     return True, "Eligible for inbound firewall rule"
 
 def _iptables_bin_for_ip(ip_str: str) -> str:
-    return "ip6tables" if ipaddress.ip_address(ip_str).version == 6 else "iptables"
+    bin_name = "ip6tables" if ipaddress.ip_address(ip_str).version == 6 else "iptables"
+    if not shutil.which(bin_name):
+        raise RuntimeError(f"Required firewall binary {bin_name!r} is not installed")
+    return bin_name
 
 def build_firewall_command(ip_str: str, rule_id: str = "manual", system_name: str | None = None) -> list[str]:
     clean_ip = _normalize_ip(ip_str)
@@ -416,15 +419,40 @@ def unblock_ip(ip_str: str, dry_run: bool = False) -> BlockResult:
         except Exception as exc:
             return BlockResult(ip=clean_ip, action="ERROR", reason=str(exc))
 
+def _discover_owned_os_rules() -> dict[str, str]:
+    """Scans live OS firewall output for SentinelNet:<rule_id> tags to recover orphaned rules."""
+    recovered: dict[str, str] = {}
+    backend, _ = resolve_firewall_backend()
+    try:
+        if backend == "ufw" and shutil.which("ufw"):
+            out = subprocess.run(["ufw", "status"], capture_output=True, text=True, timeout=4.0).stdout or ""
+            for m in re.finditer(r"DENY\s+([0-9a-fA-F:.]+).*?#\s*SentinelNet:([0-9a-fA-F]+)", out):
+                if (ip := _normalize_ip(m.group(1))):
+                    recovered[ip] = m.group(2)
+        elif backend == "iptables":
+            for bin_name in ("iptables", "ip6tables"):
+                if not shutil.which(bin_name):
+                    continue
+                out = subprocess.run([bin_name, "-S", "INPUT"], capture_output=True, text=True, timeout=4.0).stdout or ""
+                for line in out.splitlines():
+                    ip_m = re.search(r"-s\s+([0-9a-fA-F:.]+)", line)
+                    id_m = re.search(r'--comment\s+"?SentinelNet:([0-9a-fA-F]+)"?', line)
+                    if ip_m and id_m and (ip := _normalize_ip(ip_m.group(1))):
+                        recovered[ip] = id_m.group(1)
+    except Exception:
+        pass
+    return recovered
+
 def reconcile_persisted_blocks(path: Path | None = None, dry_run: bool = False) -> dict[str, list[str]]:
     target = path or STATE_FILE
     restored: list[str] = []
     expired_removed: list[str] = []
     expired_retained: list[str] = []
+    backups: list[str] = []
     corrupted = False
 
     if not target.exists():
-        return {"restored": restored, "expired": expired_removed, "retained": expired_retained}
+        return {"restored": restored, "expired": expired_removed, "retained": expired_retained, "corrupted_backups": backups}
 
     try:
         payload = json.loads(target.read_text(encoding="utf-8"))
@@ -460,7 +488,24 @@ def reconcile_persisted_blocks(path: Path | None = None, dry_run: bool = False) 
                 exp_mono = (now_mono + (exp_wall - now_wall)) if exp_wall is not None else None
                 _ACTIVE_RULES[clean_ip] = {"expires_mono": exp_mono, "rule_id": rule_id}
                 restored.append(clean_ip)
-        _save_state_unlocked(target)
+
+        if corrupted:
+            # Preserve corrupted file instead of overwriting it with empty state
+            backup_path = target.with_name(f"{target.name}.corrupt.{int(now_wall)}")
+            try:
+                os.replace(target, backup_path)
+                backups.append(str(backup_path))
+            except OSError:
+                pass
+            # Recover any SentinelNet-owned rules still present in the OS firewall
+            for os_ip, os_rule_id in _discover_owned_os_rules().items():
+                if os_ip not in _ACTIVE_RULES:
+                    _ACTIVE_RULES[os_ip] = {"expires_mono": None, "rule_id": os_rule_id}
+                    restored.append(os_ip)
+            if _ACTIVE_RULES:
+                _save_state_unlocked(target)
+        else:
+            _save_state_unlocked(target)
 
     for ip in to_unblock:
         res = unblock_ip(ip, dry_run=dry_run)
@@ -469,11 +514,12 @@ def reconcile_persisted_blocks(path: Path | None = None, dry_run: bool = False) 
         else:
             expired_retained.append(ip)
 
-    if corrupted:
-        with _BLOCKED_LOCK:
-            _save_state_unlocked(target)
-
-    return {"restored": sorted(restored), "expired": sorted(expired_removed), "retained": sorted(expired_retained)}
+    return {
+        "restored": sorted(restored),
+        "expired": sorted(expired_removed),
+        "retained": sorted(expired_retained),
+        "corrupted_backups": backups,
+    }
 
 def get_active_blocks(now: float | None = None) -> list[dict]:
     ts = time.monotonic() if now is None else now

@@ -1,4 +1,5 @@
 import hashlib
+import hmac
 import json
 import logging
 import math
@@ -14,9 +15,9 @@ from pathlib import Path
 from src import correlator, enrichment
 
 try:
-    from scapy.all import get_if_list, sniff, wrpcap, ARP, DNS, DNSQR, Ether, IP, IPv6, TCP
+    from scapy.all import get_if_list, sniff, wrpcap, ARP, DNS, DNSQR, Ether, IP, IPv6, Raw, TCP
 except ImportError:
-    get_if_list = sniff = wrpcap = ARP = DNS = DNSQR = Ether = IP = IPv6 = TCP = None
+    get_if_list = sniff = wrpcap = ARP = DNS = DNSQR = Ether = IP = IPv6 = Raw = TCP = None
 
 LOG_FILE = Path("logs/alerts.jsonl")
 EVIDENCE_DIR = Path("logs/evidence")
@@ -31,6 +32,7 @@ MAX_TRACKED_IPS = 5000
 MAX_EVENTS_PER_IP = 128
 EVIDENCE_PACKET_WINDOW = 60
 ARP_TTL_SECONDS = 1800.0
+STRIP_PCAP_PAYLOADS = True
 
 _CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _STATE_LOCK = threading.Lock()
@@ -122,6 +124,17 @@ def _extract_ip_endpoints(pkt) -> tuple[str | None, str | None]:
         return str(pkt[IPv6].src), str(pkt[IPv6].dst)
     return None, None
 
+def _minimize_packet_for_evidence(pkt):
+    if not STRIP_PCAP_PAYLOADS or Raw is None:
+        return pkt
+    try:
+        clone = pkt.copy()
+        if clone.haslayer(Raw):
+            clone[Raw].load = b"[REDACTED_L7_PAYLOAD]"
+        return clone
+    except Exception:
+        return pkt
+
 def _packet_matches_ip(pkt, target_ip: str) -> bool:
     src, dst = _extract_ip_endpoints(pkt)
     if src == target_ip or dst == target_ip:
@@ -173,23 +186,68 @@ def enforce_pcap_limits() -> None:
     if removed_any:
         _prune_manifest()
 
+def _get_manifest_key() -> bytes:
+    key_file = EVIDENCE_DIR / ".manifest_key"
+    if not key_file.exists():
+        key_file.write_bytes(secrets.token_bytes(32))
+        try:
+            os.chmod(key_file, 0o600)
+        except OSError:
+            pass
+    return key_file.read_bytes()
+
 def _record_evidence_manifest(pcap_path: Path, alert_type: str, src_ip: str, pkt_count: int) -> None:
     try:
         digest = hashlib.sha256(pcap_path.read_bytes()).hexdigest()
         manifest = EVIDENCE_DIR / "manifest.jsonl"
-        entry = {
+        prev_hmac = "0" * 64
+        if manifest.exists():
+            lines = [ln for ln in manifest.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            if lines:
+                prev_hmac = json.loads(lines[-1]).get("chain_hmac", prev_hmac)
+        payload = {
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "filename": pcap_path.name,
             "sha256": digest,
+            "prev_hmac": prev_hmac,
             "alert_type": alert_type,
             "source_ip": src_ip,
             "packet_count": pkt_count,
         }
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        payload["chain_hmac"] = hmac.new(_get_manifest_key(), canonical, hashlib.sha256).hexdigest()
         with manifest.open("a", encoding="utf-8") as mf:
-            mf.write(json.dumps(entry) + "\n")
+            mf.write(json.dumps(payload) + "\n")
         os.chmod(manifest, 0o600)
-    except OSError:
+    except (OSError, json.JSONDecodeError):
         pass
+
+def verify_evidence_manifest(evidence_dir: Path | None = None) -> tuple[bool, str]:
+    target_dir = evidence_dir or EVIDENCE_DIR
+    manifest = target_dir / "manifest.jsonl"
+    if not manifest.exists():
+        return True, "empty"
+    try:
+        key = (target_dir / ".manifest_key").read_bytes()
+        prev_hmac = "0" * 64
+        for idx, line in enumerate(manifest.read_text(encoding="utf-8").splitlines(), 1):
+            if not line.strip():
+                continue
+            entry = json.loads(line)
+            claimed_hmac = entry.pop("chain_hmac", "")
+            if entry.get("prev_hmac") != prev_hmac:
+                return False, f"Broken chain link at record {idx}"
+            canonical = json.dumps(entry, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            expected = hmac.new(key, canonical, hashlib.sha256).hexdigest()
+            if not hmac.compare_digest(claimed_hmac, expected):
+                return False, f"HMAC tamper detected at record {idx}"
+            pcap_file = target_dir / entry.get("filename", "")
+            if not pcap_file.exists() or hashlib.sha256(pcap_file.read_bytes()).hexdigest() != entry.get("sha256"):
+                return False, f"PCAP missing or hash mismatch at record {idx}"
+            prev_hmac = claimed_hmac
+        return True, "verified"
+    except Exception as exc:
+        return False, f"Manifest verification error: {exc}"
 
 def save_pcap_evidence(alert_type: str, src_ip: str) -> str | None:
     if wrpcap is None:
@@ -199,7 +257,7 @@ def save_pcap_evidence(alert_type: str, src_ip: str) -> str | None:
             return None
         snapshot = list(packet_ring_buffer)[-EVIDENCE_PACKET_WINDOW:]
 
-    relevant_pkts = [pkt for pkt in snapshot if _packet_matches_ip(pkt, src_ip)]
+    relevant_pkts = [_minimize_packet_for_evidence(pkt) for pkt in snapshot if _packet_matches_ip(pkt, src_ip)]
     if not relevant_pkts:
         return None
 
