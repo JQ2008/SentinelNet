@@ -109,8 +109,13 @@ def is_high_confidence_for_autoblock(alert: dict, now: float | None = None) -> t
     if atype == "PORT_SCAN":
         hits = _record_corroboration(f"SCAN:{src_ip}", ts)
         verified_intel = alert.get("known_bad") is True and alert.get("intel_verified") is True
-        if hits >= REQUIRED_SCAN_CORROBORATIONS or (verified_intel and hits >= 1):
+        verified_src = alert.get("verified_source") is True
+        if verified_intel and hits >= 1:
+            return True, "VERIFIED_INTEL_SCAN"
+        if verified_src and hits >= REQUIRED_SCAN_CORROBORATIONS:
             return True, "CORROBORATED_SCAN"
+        if hits >= REQUIRED_SCAN_CORROBORATIONS:
+            return False, "UNVERIFIED_SCAN_HOLD"
         return False, "CONFIDENCE_HOLD"
 
     return False, "CONFIDENCE_HOLD"
@@ -271,7 +276,7 @@ def build_dashboard(
         f"Decoys ({rich_escape(honeypot_host)}): [bold cyan]SSH:{port} HTTP:8080 Telnet:2323[/bold cyan] | "
         f"Defense: {mode_label}"
     )
-    return Panel(table, title="[bold green]SentinelNet v2.6.1 — IDS, Deception & Forensics[/bold green]", subtitle=header)
+    return Panel(table, title="[bold green]SentinelNet v2.7.0 — IDS, Deception & Forensics[/bold green]", subtitle=header)
 
 def _has_firewall_privileges() -> bool:
     if platform.system().lower() == "windows":

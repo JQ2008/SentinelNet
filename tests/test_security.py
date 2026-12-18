@@ -456,3 +456,84 @@ def test_encrypted_ed25519_private_key_signing(tmp_path, monkeypatch):
     enrichment.sign_feed_file(feed, key_path=priv_path, password=passphrase)
     enrichment.reset_intel_cache()
     assert enrichment.lookup_ip_tags("93.184.216.34", path=feed) == ["ENC_KEY_BAD"]
+
+def test_spoofed_syn_scan_cannot_trigger_autoblock_without_verification():
+    cli.reset_response_state()
+    scan_alert = {"type": "PORT_SCAN", "source_ip": "8.8.4.4", "unique_ports_count": 12}
+    assert cli.evaluate_alert_response(scan_alert, dry_run=True, now=100.0) == "CONFIDENCE_HOLD"
+    assert cli.evaluate_alert_response(scan_alert, dry_run=True, now=120.0) == "UNVERIFIED_SCAN_HOLD"
+
+    verified_scan = {"type": "PORT_SCAN", "source_ip": "93.184.216.88", "verified_source": True}
+    assert cli.evaluate_alert_response(verified_scan, dry_run=True, now=100.0) == "CONFIDENCE_HOLD"
+    assert cli.evaluate_alert_response(verified_scan, dry_run=True, now=120.0) == "DRY_RUN_BLOCK"
+
+@pytest.mark.scapy
+def test_manifest_chain_remains_valid_after_pcap_retention_pruning(tmp_path, monkeypatch):
+    evidence_dir = tmp_path / "evidence"
+    monkeypatch.setattr(detector, "EVIDENCE_DIR", evidence_dir)
+    monkeypatch.setattr(detector, "MAX_PCAP_FILES", 2)
+    detector.packet_ring_buffer.clear()
+
+    for i in range(4):
+        detector.packet_ring_buffer.append(IP(src=f"198.51.100.{200 + i}", dst="10.0.0.1") / TCP(dport=80, flags="S"))
+        detector.save_pcap_evidence("PORT_SCAN", f"198.51.100.{200 + i}")
+        time.sleep(0.01)
+
+    assert len(list(evidence_dir.glob("20*.pcap"))) == 2
+    ok, msg = detector.verify_evidence_manifest(evidence_dir)
+    assert ok is True and msg == "verified"
+
+def test_firewall_backend_persists_across_backend_changes(tmp_path, monkeypatch):
+    state_file = tmp_path / "firewall_state.json"
+    monkeypatch.setattr(responder, "STATE_FILE", state_file)
+    monkeypatch.setattr(responder, "ALLOWLIST_FILE", tmp_path / "allowlist.json")
+    responder.reset_blocked_cache(clear_state_file=True)
+
+    executed: list[list[str]] = []
+    monkeypatch.setattr(responder.subprocess, "run", lambda cmd, **kw: executed.append(cmd))
+    monkeypatch.setattr(responder.shutil, "which", lambda b: f"/sbin/{b}" if b in ("iptables", "ufw") else None)
+
+    monkeypatch.setattr(responder, "resolve_firewall_backend", lambda s=None: ("iptables", "iptables"))
+    assert responder.block_ip("93.184.216.210", dry_run=False, ttl_seconds=600).action == "BLOCKED"
+    assert executed[-1][0] == "iptables"
+
+    monkeypatch.setattr(responder, "resolve_firewall_backend", lambda s=None: ("ufw", "UFW (Active)"))
+    assert responder.unblock_ip("93.184.216.210", dry_run=False).action == "UNBLOCKED"
+    assert executed[-1][0] == "iptables"
+
+@pytest.mark.scapy
+def test_dns_tunnel_alert_redacts_high_entropy_label_by_default(tmp_path, monkeypatch):
+    log_file = tmp_path / "alerts.jsonl"
+    monkeypatch.setattr(detector, "LOG_FILE", log_file)
+    monkeypatch.setattr(detector, "RAW_DNS_LOGGING", False)
+    detector.last_alerted.clear()
+
+    secret_sub = "a9f8d7c6b5e43210fedcba9876543210x9y8z7w6v5u4"
+    pkt = IP(src="10.0.0.77", dst="8.8.8.8") / UDP(dport=53) / DNS(rd=1, qd=DNSQR(qname=f"{secret_sub}.evil-c2.org"))
+    detector.analyze_packet(pkt)
+
+    alerts = [json.loads(line) for line in log_file.read_text().splitlines()]
+    assert len(alerts) == 1
+    assert secret_sub not in alerts[0]["query"]
+    assert "[REDACTED:" in alerts[0]["query"] and alerts[0]["query"].endswith(".evil-c2.org")
+
+def test_web_soc_reads_all_rotated_logs_and_sets_csp_headers(tmp_path, monkeypatch):
+    log_file = tmp_path / "alerts.jsonl"
+    monkeypatch.setattr(web, "LOG_FILE", log_file)
+    for idx in (3, 2, 1):
+        Path(f"{log_file}.{idx}").write_text(
+            json.dumps({"timestamp": f"2026-12-18T00:0{4-idx}:00Z", "type": "PORT_SCAN", "source_ip": f"198.51.100.{idx}"}) + "\n",
+            encoding="utf-8",
+        )
+    log_file.write_text(
+        json.dumps({"timestamp": "2026-12-18T00:04:00Z", "type": "PORT_SCAN", "source_ip": "198.51.100.4"}) + "\n",
+        encoding="utf-8",
+    )
+
+    alerts, corrupted = web.read_alerts(limit=10)
+    assert corrupted == 0
+    assert [a["source_ip"] for a in alerts] == ["198.51.100.4", "198.51.100.1", "198.51.100.2", "198.51.100.3"]
+
+    resp = TestClient(web.app).get("/")
+    assert "frame-ancestors 'none'" in resp.headers.get("content-security-policy", "")
+    assert resp.headers.get("x-frame-options") == "DENY"

@@ -1,7 +1,7 @@
 # Security Policy & Operational Guardrails
 
 ## Threat Model & Scope
-SentinelNet v2.6.1 is a host-based Intrusion Detection System (IDS), low-interaction protocol emulator suite, forensic packet recorder, and local Web SOC intended for host monitoring and authorized lab testing.
+SentinelNet v2.7.0 is a host-based Intrusion Detection System (IDS), low-interaction protocol emulator suite, forensic packet recorder, and local Web SOC intended for host monitoring and authorized lab testing.
 - **Low-Interaction Protocol Emulation:** The SSH (`2222`), HTTP (`8080`), and Telnet (`2323`) listeners are lightweight banner, login-form, and prompt emulators—not full OpenSSH, nginx, or Telnet servers. They never execute shell commands or authenticate against OS accounts.
 - **Network Isolation:** Decoy listeners bind to `127.0.0.1` by default. Passing `--expose-lan` (`0.0.0.0`) exposes decoy ports across active interfaces and should only be used on isolated networks you control.
 

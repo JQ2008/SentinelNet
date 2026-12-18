@@ -15,7 +15,7 @@ from pathlib import Path
 from src import correlator, enrichment
 
 try:
-    from scapy.all import get_if_list, sniff, wrpcap, ARP, DNS, DNSQR, Ether, IP, IPv6, Raw, TCP, UDP
+    from scapy.all import AsyncSniffer, get_if_list, sniff, wrpcap, ARP, DNS, DNSQR, Ether, IP, IPv6, Raw, TCP, UDP
 except ImportError:
     get_if_list = sniff = wrpcap = ARP = DNS = DNSQR = Ether = IP = IPv6 = Raw = TCP = None
 
@@ -33,6 +33,7 @@ MAX_EVENTS_PER_IP = 128
 EVIDENCE_PACKET_WINDOW = 60
 ARP_TTL_SECONDS = 1800.0
 STRIP_PCAP_PAYLOADS = True
+RAW_DNS_LOGGING = False
 
 _CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _STATE_LOCK = threading.Lock()
@@ -148,52 +149,59 @@ def _packet_matches_ip(pkt, target_ip: str) -> bool:
         return True
     return False
 
-def _prune_manifest() -> None:
-    manifest = EVIDENCE_DIR / "manifest.jsonl"
-    if not manifest.exists():
-        return
+def _manifest_key_path(target_dir: Path | None = None) -> Path:
+    return (target_dir or EVIDENCE_DIR).parent / ".manifest_key"
+
+def _append_manifest_record(payload: dict, target_dir: Path | None = None) -> None:
+    base = target_dir or EVIDENCE_DIR
+    manifest = base / "manifest.jsonl"
+    prev_hmac = "0" * 64
+    if manifest.exists():
+        lines = [ln for ln in manifest.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        if lines:
+            prev_hmac = json.loads(lines[-1]).get("chain_hmac", prev_hmac)
+    rec = dict(payload, prev_hmac=prev_hmac)
+    canonical = json.dumps(rec, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    rec["chain_hmac"] = hmac.new(_get_manifest_key(base), canonical, hashlib.sha256).hexdigest()
+    with manifest.open("a", encoding="utf-8") as mf:
+        mf.write(json.dumps(rec) + "\n")
     try:
-        kept = []
-        for line in manifest.read_text(encoding="utf-8").splitlines():
-            try:
-                obj = json.loads(line)
-                fname = obj.get("filename", "")
-                if fname and (EVIDENCE_DIR / fname).exists():
-                    kept.append(json.dumps(obj))
-            except Exception:
-                continue
-        manifest.write_text(("\n".join(kept) + "\n") if kept else "", encoding="utf-8")
+        os.chmod(manifest, 0o600)
     except OSError:
         pass
 
 def enforce_pcap_limits() -> None:
     if not EVIDENCE_DIR.exists():
         return
-    items = []
-    for p in EVIDENCE_DIR.glob("20*.pcap"):
-        try:
-            st = p.stat()
-            items.append((st.st_mtime, st.st_size, p))
-        except OSError:
-            continue
-    items.sort(key=lambda t: t[0])
-    removed_any = False
+    items = sorted(
+        [(p.stat().st_mtime, p.stat().st_size, p) for p in EVIDENCE_DIR.glob("20*.pcap") if p.exists()],
+        key=lambda t: t[0],
+    )
+    pruned: list[str] = []
     while len(items) > MAX_PCAP_FILES:
         _, _, oldest = items.pop(0)
         oldest.unlink(missing_ok=True)
-        removed_any = True
+        pruned.append(oldest.name)
     total_bytes = sum(sz for _, sz, _ in items)
     while items and total_bytes > MAX_PCAP_BYTES:
         _, sz, oldest = items.pop(0)
         oldest.unlink(missing_ok=True)
         total_bytes -= sz
-        removed_any = True
-    if removed_any:
-        _prune_manifest()
+        pruned.append(oldest.name)
+    if pruned:
+        try:
+            _append_manifest_record({
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "event": "PRUNE_CHECKPOINT",
+                "pruned_files": sorted(pruned),
+            })
+        except (OSError, json.JSONDecodeError):
+            pass
 
-def _get_manifest_key() -> bytes:
-    key_file = EVIDENCE_DIR / ".manifest_key"
+def _get_manifest_key(target_dir: Path | None = None) -> bytes:
+    key_file = _manifest_key_path(target_dir)
     if not key_file.exists():
+        key_file.parent.mkdir(parents=True, exist_ok=True)
         key_file.write_bytes(secrets.token_bytes(32))
         try:
             os.chmod(key_file, 0o600)
@@ -203,27 +211,15 @@ def _get_manifest_key() -> bytes:
 
 def _record_evidence_manifest(pcap_path: Path, alert_type: str, src_ip: str, pkt_count: int) -> None:
     try:
-        digest = hashlib.sha256(pcap_path.read_bytes()).hexdigest()
-        manifest = EVIDENCE_DIR / "manifest.jsonl"
-        prev_hmac = "0" * 64
-        if manifest.exists():
-            lines = [ln for ln in manifest.read_text(encoding="utf-8").splitlines() if ln.strip()]
-            if lines:
-                prev_hmac = json.loads(lines[-1]).get("chain_hmac", prev_hmac)
-        payload = {
+        _append_manifest_record({
             "timestamp": datetime.now(timezone.utc).isoformat(),
+            "event": "PCAP_CAPTURED",
             "filename": pcap_path.name,
-            "sha256": digest,
-            "prev_hmac": prev_hmac,
+            "sha256": hashlib.sha256(pcap_path.read_bytes()).hexdigest(),
             "alert_type": alert_type,
             "source_ip": src_ip,
             "packet_count": pkt_count,
-        }
-        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        payload["chain_hmac"] = hmac.new(_get_manifest_key(), canonical, hashlib.sha256).hexdigest()
-        with manifest.open("a", encoding="utf-8") as mf:
-            mf.write(json.dumps(payload) + "\n")
-        os.chmod(manifest, 0o600)
+        })
     except (OSError, json.JSONDecodeError):
         pass
 
@@ -233,23 +229,25 @@ def verify_evidence_manifest(evidence_dir: Path | None = None) -> tuple[bool, st
     if not manifest.exists():
         return True, "empty"
     try:
-        key = (target_dir / ".manifest_key").read_bytes()
+        key_path = _manifest_key_path(target_dir)
+        if not key_path.exists() and (target_dir / ".manifest_key").exists():
+            key_path = target_dir / ".manifest_key"
+        key = key_path.read_bytes()
+        entries = [json.loads(ln) for ln in manifest.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        pruned = {fn for e in entries if e.get("event") == "PRUNE_CHECKPOINT" for fn in e.get("pruned_files", [])}
         prev_hmac = "0" * 64
-        for idx, line in enumerate(manifest.read_text(encoding="utf-8").splitlines(), 1):
-            if not line.strip():
-                continue
-            entry = json.loads(line)
-            claimed_hmac = entry.pop("chain_hmac", "")
+        for idx, entry in enumerate(entries, 1):
+            claimed = entry.pop("chain_hmac", "")
             if entry.get("prev_hmac") != prev_hmac:
                 return False, f"Broken chain link at record {idx}"
             canonical = json.dumps(entry, sort_keys=True, separators=(",", ":")).encode("utf-8")
-            expected = hmac.new(key, canonical, hashlib.sha256).hexdigest()
-            if not hmac.compare_digest(claimed_hmac, expected):
+            if not hmac.compare_digest(claimed, hmac.new(key, canonical, hashlib.sha256).hexdigest()):
                 return False, f"HMAC tamper detected at record {idx}"
-            pcap_file = target_dir / entry.get("filename", "")
-            if not pcap_file.exists() or hashlib.sha256(pcap_file.read_bytes()).hexdigest() != entry.get("sha256"):
-                return False, f"PCAP missing or hash mismatch at record {idx}"
-            prev_hmac = claimed_hmac
+            if entry.get("event", "PCAP_CAPTURED") == "PCAP_CAPTURED" and entry.get("filename") not in pruned:
+                pf = target_dir / entry.get("filename", "")
+                if not pf.exists() or hashlib.sha256(pf.read_bytes()).hexdigest() != entry.get("sha256"):
+                    return False, f"PCAP missing or hash mismatch at record {idx}"
+            prev_hmac = claimed
         return True, "verified"
     except Exception as exc:
         return False, f"Manifest verification error: {exc}"
@@ -339,22 +337,32 @@ def log_arp_alert(claimed_ip: str, original_mac: str, new_mac: str, simulated: b
     print(f"\033[91m[ALERT][ARP_SPOOF]\033[0m IP {clean_ip} MAC conflict: pinned {clean_orig} vs {clean_new}")
     write_alert(alert)
 
-def log_dns_alert(src_ip: str, qname: str, entropy: float, suspicious_label: str = "", simulated: bool = False) -> None:
-    clean_ip = sanitize_untrusted(src_ip, max_len=45)
+def sanitize_dns_query_for_alert(qname: str, suspicious_label: str = "") -> tuple[str, str]:
     clean_qname = sanitize_untrusted(qname, max_len=253)
     clean_label = sanitize_untrusted(suspicious_label, max_len=63)
+    if RAW_DNS_LOGGING or not clean_label:
+        return clean_qname, clean_label
+    digest = hashlib.sha256(clean_label.encode("utf-8")).hexdigest()[:8]
+    redacted = f"[REDACTED:{len(clean_label)}B:{digest}]"
+    parts = [redacted if part == clean_label else part for part in clean_qname.split(".")]
+    return ".".join(parts), redacted
+
+def log_dns_alert(src_ip: str, qname: str, entropy: float, suspicious_label: str = "", simulated: bool = False) -> None:
+    clean_ip = sanitize_untrusted(src_ip, max_len=45)
+    logged_qname, logged_label = sanitize_dns_query_for_alert(qname, suspicious_label)
     alert = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "type": "DNS_TUNNEL",
         "severity": "HIGH",
         "service": "dns-ids",
         "source_ip": clean_ip,
-        "query": clean_qname,
-        "suspicious_label": clean_label,
+        "query": logged_qname,
+        "suspicious_label": logged_label,
+        "suspicious_label_len": len(suspicious_label),
         "entropy": round(entropy, 3),
         "simulated": bool(simulated),
     }
-    print(f"\033[91m[ALERT][DNS_TUNNEL]\033[0m {clean_ip} high-entropy label ({entropy:.2f} bits): {clean_qname[:45]}...")
+    print(f"\033[91m[ALERT][DNS_TUNNEL]\033[0m {clean_ip} high-entropy label ({entropy:.2f} bits): {logged_qname[:60]}")
     write_alert(alert)
 
 def handle_arp(pkt, simulated: bool = False) -> None:
@@ -487,13 +495,17 @@ def start_sniffer(iface: str | list[str] | None = None, stop_event: threading.Ev
     SNIFFER_STATUS["detail"] = str(target or "default")
     print(f"[*] SentinelNet Packet Detector (TCP + ARP + DNS) listening on {SNIFFER_STATUS['detail']}...")
     try:
-        sniff(
-            iface=target,
-            filter="tcp or arp or udp port 53",
-            prn=analyze_packet,
-            store=False,
-            stop_filter=(lambda _: stop_event.is_set()) if stop_event is not None else None,
-        )
+        if AsyncSniffer is not None and stop_event is not None:
+            sniffer = AsyncSniffer(iface=target, filter="tcp or arp or udp port 53", prn=analyze_packet, store=False)
+            sniffer.start()
+            while not stop_event.is_set():
+                stop_event.wait(timeout=0.5)
+            sniffer.stop()
+        elif stop_event is not None:
+            while not stop_event.is_set():
+                sniff(iface=target, filter="tcp or arp or udp port 53", prn=analyze_packet, store=False, timeout=0.5)
+        else:
+            sniff(iface=target, filter="tcp or arp or udp port 53", prn=analyze_packet, store=False)
         SNIFFER_STATUS["state"] = "STOPPED"
     except Exception as exc:
         SNIFFER_STATUS["state"] = "ERROR"

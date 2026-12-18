@@ -215,7 +215,7 @@ def _save_state_unlocked(path: Path | None = None) -> None:
     for ip, meta in sorted(_ACTIVE_RULES.items()):
         exp_mono = meta.get("expires_mono")
         exp_wall = (now_wall + max(0.0, exp_mono - now_mono)) if exp_mono is not None else None
-        records[ip] = {"expires_at": exp_wall, "rule_id": meta.get("rule_id", "")}
+        records[ip] = {"expires_at": exp_wall, "rule_id": meta.get("rule_id", ""), "backend": meta.get("backend")}
     fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), prefix=".fwstate_", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as tmp_f:
@@ -265,12 +265,12 @@ def _iptables_bin_for_ip(ip_str: str) -> str:
         raise RuntimeError(f"Required firewall binary {bin_name!r} is not installed")
     return bin_name
 
-def build_firewall_command(ip_str: str, rule_id: str = "manual", system_name: str | None = None) -> list[str]:
+def build_firewall_command(ip_str: str, rule_id: str = "manual", system_name: str | None = None, backend_override: str | None = None) -> list[str]:
     clean_ip = _normalize_ip(ip_str)
     if not clean_ip:
         raise ValueError(f"Invalid IP address: {ip_str!r}")
     owner_tag = f"{RULE_OWNER_PREFIX}:{rule_id}"
-    backend, _ = resolve_firewall_backend(system_name)
+    backend = backend_override or resolve_firewall_backend(system_name)[0]
     if backend == "netsh":
         return ["netsh", "advfirewall", "firewall", "add", "rule", f"name={RULE_OWNER_PREFIX}_Block_{clean_ip}_{rule_id}", "dir=in", "action=block", f"remoteip={clean_ip}"]
     if backend == "ufw":
@@ -279,12 +279,12 @@ def build_firewall_command(ip_str: str, rule_id: str = "manual", system_name: st
         return [_iptables_bin_for_ip(clean_ip), "-I", "INPUT", "-s", clean_ip, "-m", "comment", "--comment", owner_tag, "-j", "DROP"]
     raise RuntimeError("No active supported firewall backend (netsh, ufw, or iptables) is available")
 
-def build_unblock_command(ip_str: str, rule_id: str = "manual", system_name: str | None = None) -> list[str]:
+def build_unblock_command(ip_str: str, rule_id: str = "manual", system_name: str | None = None, backend_override: str | None = None) -> list[str]:
     clean_ip = _normalize_ip(ip_str)
     if not clean_ip:
         raise ValueError(f"Invalid IP address: {ip_str!r}")
     owner_tag = f"{RULE_OWNER_PREFIX}:{rule_id}"
-    backend, _ = resolve_firewall_backend(system_name)
+    backend = backend_override or resolve_firewall_backend(system_name)[0]
     if backend == "netsh":
         return ["netsh", "advfirewall", "firewall", "delete", "rule", f"name={RULE_OWNER_PREFIX}_Block_{clean_ip}_{rule_id}"]
     if backend == "ufw":
@@ -352,13 +352,14 @@ def block_ip(
                 return BlockResult(ip=clean_ip, action="RATE_LIMITED", reason=f"Block rate limit ({max_per_minute}/min) exceeded")
 
             rule_id = secrets.token_hex(4)
+            backend_key, _ = resolve_firewall_backend()
             if not dry_run:
-                _ACTIVE_RULES[clean_ip] = {"expires_mono": None, "rule_id": rule_id}
+                _ACTIVE_RULES[clean_ip] = {"expires_mono": None, "rule_id": rule_id, "backend": backend_key}
                 _BLOCK_TIMESTAMPS.append(now)
                 reserved_ts = now
 
         try:
-            cmd = build_firewall_command(clean_ip, rule_id=rule_id)
+            cmd = build_firewall_command(clean_ip, rule_id=rule_id, backend_override=backend_key)
         except RuntimeError as exc:
             if reserved_ts is not None:
                 _rollback_reservation(clean_ip, reserved_ts)
@@ -376,12 +377,12 @@ def block_ip(
         applied_at = time.monotonic()
         try:
             with _BLOCKED_LOCK:
-                _ACTIVE_RULES[clean_ip] = {"expires_mono": (applied_at + effective_ttl) if effective_ttl else None, "rule_id": rule_id}
+                _ACTIVE_RULES[clean_ip] = {"expires_mono": (applied_at + effective_ttl) if effective_ttl else None, "rule_id": rule_id, "backend": backend_key}
                 _save_state_unlocked()
         except OSError as exc:
             # Roll back OS rule if persistence fails so OS firewall never outlives state tracking
             try:
-                undo_cmd = build_unblock_command(clean_ip, rule_id=rule_id)
+                undo_cmd = build_unblock_command(clean_ip, rule_id=rule_id, backend_override=backend_key)
                 subprocess.run(undo_cmd, check=False, capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT)
             except Exception:
                 pass
@@ -403,7 +404,7 @@ def unblock_ip(ip_str: str, dry_run: bool = False) -> BlockResult:
 
         rule_id = existing.get("rule_id", "manual")
         try:
-            cmd = build_unblock_command(clean_ip, rule_id=rule_id)
+            cmd = build_unblock_command(clean_ip, rule_id=rule_id, backend_override=existing.get("backend"))
         except RuntimeError as exc:
             return BlockResult(ip=clean_ip, action="UNAVAILABLE", reason=str(exc))
 
@@ -475,6 +476,7 @@ def reconcile_persisted_blocks(path: Path | None = None, dry_run: bool = False) 
                 continue
             raw_exp = entry.get("expires_at")
             rule_id = str(entry.get("rule_id") or secrets.token_hex(4))[:16]
+            rec_be = entry.get("backend") if entry.get("backend") in ("netsh", "ufw", "iptables") else None
             try:
                 exp_wall = float(raw_exp) if raw_exp is not None else None
             except (ValueError, TypeError):
@@ -482,11 +484,11 @@ def reconcile_persisted_blocks(path: Path | None = None, dry_run: bool = False) 
                 continue
 
             if exp_wall is not None and exp_wall <= now_wall:
-                _ACTIVE_RULES[clean_ip] = {"expires_mono": now_mono, "rule_id": rule_id}
+                _ACTIVE_RULES[clean_ip] = {"expires_mono": now_mono, "rule_id": rule_id, "backend": rec_be}
                 to_unblock.append(clean_ip)
             else:
                 exp_mono = (now_mono + (exp_wall - now_wall)) if exp_wall is not None else None
-                _ACTIVE_RULES[clean_ip] = {"expires_mono": exp_mono, "rule_id": rule_id}
+                _ACTIVE_RULES[clean_ip] = {"expires_mono": exp_mono, "rule_id": rule_id, "backend": rec_be}
                 restored.append(clean_ip)
 
         if corrupted:

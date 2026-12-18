@@ -99,6 +99,12 @@ async def security_headers_and_rate_limit(request: Request, call_next):
     response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
     response.headers["Pragma"] = "no-cache"
     response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+        "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+        "connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+    )
     return response
 
 def verify_auth(
@@ -120,7 +126,7 @@ def verify_auth(
     raise HTTPException(status_code=403, detail="Unauthorized: valid session or X-Sentinel-Token required")
 
 def read_alerts(limit: int = 200) -> tuple[list[dict], int]:
-    candidates = [Path(f"{LOG_FILE}.1"), LOG_FILE]
+    candidates = [Path(f"{LOG_FILE}.{i}") for i in range(3, 0, -1)] + [LOG_FILE]
     alerts = []
     corrupted = 0
     for path in candidates:
