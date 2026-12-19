@@ -38,10 +38,10 @@
       <small style="color:#64748b;">Localhost Control Plane (127.0.0.1) &bull; Authenticated Session</small>
     </div>
     <div style="display:flex;gap:8px;flex-wrap:wrap;">
-      <button class="sim" onclick="sim('port_scan')">+ Sim Port Scan</button>
-      <button class="sim" onclick="sim('dns_tunnel')">+ Sim DNS Tunnel</button>
-      <button class="sim" onclick="sim('honeypot')">+ Sim SSH Probe</button>
-      <button class="primary" onclick="downloadFile('/api/report', 'sentinelnet_incident_report.json')">Export JSON Report</button>
+      <button class="sim" data-action="sim" data-sim="port_scan">+ Sim Port Scan</button>
+      <button class="sim" data-action="sim" data-sim="dns_tunnel">+ Sim DNS Tunnel</button>
+      <button class="sim" data-action="sim" data-sim="honeypot">+ Sim SSH Probe</button>
+      <button class="primary" data-action="download" data-url="/api/report" data-filename="sentinelnet_incident_report.json">Export JSON Report</button>
     </div>
   </header>
   <div id="integrity-banner" class="warn-banner hidden"></div>
@@ -54,14 +54,14 @@
     <div class="card"><span>Saved PCAPs</span><strong id="c-pcap">0</strong></div>
   </div>
   <div class="tabs">
-    <button class="tab active" id="tab-btn-alerts" onclick="switchTab('alerts')">Live Incident Feed</button>
-    <button class="tab" id="tab-btn-arp" onclick="switchTab('arp')">Network ARP Table</button>
-    <button class="tab" id="tab-btn-pcaps" onclick="switchTab('pcaps')">PCAP Evidence Vault</button>
-    <button class="tab" id="tab-btn-defense" onclick="switchTab('defense')">Firewall, Attackers &amp; Allowlist</button>
+    <button class="tab active" id="tab-btn-alerts" data-action="tab" data-tab="alerts">Live Incident Feed</button>
+    <button class="tab" id="tab-btn-arp" data-action="tab" data-tab="arp">Network ARP Table</button>
+    <button class="tab" id="tab-btn-pcaps" data-action="tab" data-tab="pcaps">PCAP Evidence Vault</button>
+    <button class="tab" id="tab-btn-defense" data-action="tab" data-tab="defense">Firewall, Attackers &amp; Allowlist</button>
   </div>
   <div id="view-alerts">
     <div class="toolbar">
-      <select id="filter-type" onchange="refresh()">
+      <select id="filter-type" data-action="filter-refresh">
         <option value="ALL">All Threat Types</option>
         <option value="HONEYPOT_HIT">Honeypot Hits</option>
         <option value="PORT_SCAN">Port Scans</option>
@@ -69,9 +69,9 @@
         <option value="DNS_TUNNEL">DNS Tunneling</option>
         <option value="INTRUSION_CHAIN">Intrusion Chains</option>
       </select>
-      <input id="search-q" placeholder="Filter by IP or payload..." oninput="refresh()" style="min-width:220px;">
-      <button onclick="allowIpPrompt()">+ Allowlist IP</button>
-      <button class="danger" onclick="clearLogs()">Clear Feed</button>
+      <input id="search-q" placeholder="Filter by IP or payload..." data-action="search-refresh" style="min-width:220px;">
+      <button data-action="allow-ip">+ Allowlist IP</button>
+      <button class="danger" data-action="clear-logs">Clear Feed</button>
     </div>
     <table>
       <thead><tr><th>Timestamp (UTC)</th><th>Type</th><th>Service</th><th>Source IP</th><th>Details &amp; Response Actions</th></tr></thead>

@@ -853,3 +853,17 @@ def test_alerts_and_report_pagination_bounds(tmp_path, monkeypatch):
     for bad_qs in ("limit=0", "limit=1001", "limit=5000", "offset=-1"):
         assert client.get(f"/api/alerts?{bad_qs}", headers=headers).status_code == 422
         assert client.get(f"/api/report?{bad_qs}", headers=headers).status_code == 422
+
+
+def test_dashboard_html_has_no_inline_event_handlers():
+    import re
+    from pathlib import Path
+
+    html_path = Path(__file__).resolve().parent.parent / "src" / "dashboard.html"
+    content = html_path.read_text(encoding="utf-8")
+
+    pattern = re.compile(
+        r"""(?is)<\s*[a-z0-9:-]+[^>]*\bon(?:click|change|submit|load|error|input|keydown|keyup|mouseover|focus|blur)\s*=""",
+    )
+    matches = pattern.findall(content)
+    assert not matches, f"Found inline event handler(s) in src/dashboard.html: {matches}"
