@@ -466,12 +466,15 @@ def unblock_ip(ip_str: str, dry_run: bool = False) -> BlockResult:
                 try:
                     _save_state_unlocked()
                 except Exception as save_exc:
-                    if prev_meta is not None:
-                        _ACTIVE_RULES[clean_ip] = prev_meta
+                    reconcile_entry = dict(prev_meta) if isinstance(prev_meta, dict) else {"rule_id": rule_id}
+                    reconcile_entry["reconcile_pending"] = True
+                    reconcile_entry["reconcile_reason"] = f"unblock_state_save_failed: {save_exc}"
+                    reconcile_entry["reconcile_recorded_at"] = time.time()
+                    _ACTIVE_RULES[clean_ip] = reconcile_entry
                     return BlockResult(
                         ip=clean_ip,
                         action="ERROR",
-                        reason=f"Removed OS rule, but state save failed (restored memory): {save_exc}",
+                        reason=f"Removed OS rule, but state save failed (reconciliation pending): {save_exc}",
                         rule_id=rule_id,
                     )
             return BlockResult(ip=clean_ip, action="UNBLOCKED", reason=f"Removed owned rule {RULE_OWNER_PREFIX}:{rule_id}", rule_id=rule_id)
@@ -518,6 +521,17 @@ def _discover_owned_os_rules() -> dict[str, tuple[str, str]]:
     return recovered
 
 def reconcile_persisted_blocks(path: Path | None = None, dry_run: bool = False) -> dict[str, list[str]]:
+    # F-04: drain pending unblock reconciliations before re-applying persisted blocks
+    with _BLOCKED_LOCK:
+        pending_ips = [ip for ip, meta in _ACTIVE_RULES.items() if isinstance(meta, dict) and meta.get('reconcile_pending')]
+        for ip in pending_ips:
+            _ACTIVE_RULES.pop(ip, None)
+        if pending_ips:
+            try:
+                _save_state_unlocked()
+            except Exception:
+                for ip in pending_ips:
+                    _ACTIVE_RULES[ip] = {'reconcile_pending': True, 'reconcile_reason': 'reconcile_save_failed'}
     target = path or STATE_FILE
     restored: list[str] = []
     expired_removed: list[str] = []

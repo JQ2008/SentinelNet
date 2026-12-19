@@ -8,8 +8,11 @@ import time
 from collections import Counter, OrderedDict, deque
 from datetime import datetime, timezone
 from pathlib import Path
+import os
+from src.chain_lock import chain_exclusive_lock
 from fastapi import Query, Cookie, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 try:
@@ -38,6 +41,10 @@ _FAILED_LOGINS: OrderedDict[str, deque[float]] = OrderedDict()
 _SESSIONS: OrderedDict[str, dict] = OrderedDict()
 
 app = FastAPI(title="SentinelNet Interactive Web SOC")
+_STATIC_DIR = Path(__file__).resolve().parent / "static"
+if _STATIC_DIR.is_dir():
+    app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
+
 
 LOGIN_PAGE_HTML = """<!DOCTYPE html>
 <html lang="en"><head><meta charset="UTF-8"><title>SentinelNet SOC Login</title>
@@ -50,9 +57,7 @@ button{width:100%;padding:10px;background:#0284c7;border:none;border-radius:6px;
 <body><div class="box"><h2>SentinelNet SOC</h2><p>Enter the local startup session token (saved to logs/.session_token).</p>
 <form id="f"><input id="tok" type="password" maxlength="256" placeholder="Session Token" required autocomplete="off">
 <button type="submit">Unlock Dashboard</button><div id="err" class="err"></div></form></div>
-<script>document.getElementById('f').addEventListener('submit',async e=>{e.preventDefault();
-const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:document.getElementById('tok').value})});
-if(r.ok){window.location.reload();}else{document.getElementById('err').textContent='Invalid token or rate limited.';}});</script></body></html>"""
+<script src="/static/login.js" defer></script></body></html>"""
 
 class IpAction(BaseModel):
     ip: str = Field(..., max_length=64)
@@ -239,7 +244,7 @@ def verify_admin_audit_chain(audit_file: Path | None = None) -> tuple[bool, str]
 
 def _record_admin_audit(action: str, client_ip: str = "local", target: str = "", outcome: str = "ok") -> None:
     try:
-        with _AUDIT_CHAIN_LOCK:
+        with _AUDIT_CHAIN_LOCK, chain_exclusive_lock(ADMIN_AUDIT_FILE):
             ADMIN_AUDIT_FILE.parent.mkdir(parents=True, exist_ok=True)
             prev_hash = _read_last_audit_hash(ADMIN_AUDIT_FILE)
             entry = {
@@ -253,8 +258,9 @@ def _record_admin_audit(action: str, client_ip: str = "local", target: str = "",
             entry["entry_hash"] = _compute_audit_entry_hash({k: v for k, v in entry.items() if k != "entry_hash"}, prev_hash)
             with ADMIN_AUDIT_FILE.open("a", encoding="utf-8") as af:
                 af.write(json.dumps(entry) + "\n")
+                af.flush()
+                os.fsync(af.fileno())
             try:
-                import os
                 os.chmod(ADMIN_AUDIT_FILE, 0o600)
             except OSError:
                 pass
