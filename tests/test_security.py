@@ -177,10 +177,17 @@ def test_pcap_rotation_caps_disk_usage(tmp_path, monkeypatch):
     assert len(list(evidence_dir.glob("20*.pcap"))) == 3
 
 def test_dashboard_html_uses_zero_innerhtml_and_safe_dom():
+    import re
+
     html = Path("src/dashboard.html").read_text(encoding="utf-8")
+    js = Path("src/static/dashboard.js").read_text(encoding="utf-8")
+
     assert "innerHTML" not in html
-    assert "textContent" in html
     assert "URLSearchParams" not in html
+    assert "/static/dashboard.js" in html
+    assert not re.search(r"<script(?![^>]*\bsrc=)[^>]*>", html, flags=re.I)
+    assert "innerHTML" not in js
+    assert "textContent" in js
 
 def test_cross_platform_and_ipv6_firewall_ownership_commands(monkeypatch):
     ufw_cmd = responder.build_firewall_command("93.184.216.5", rule_id="abcd1234", system_name="Linux")

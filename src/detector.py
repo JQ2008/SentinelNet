@@ -1,3 +1,4 @@
+from src.chain_lock import chain_exclusive_lock
 import hashlib
 import hmac
 import json
@@ -157,16 +158,19 @@ def _manifest_key_path(target_dir: Path | None = None) -> Path:
 def _append_manifest_record(payload: dict, target_dir: Path | None = None) -> None:
     base = target_dir or EVIDENCE_DIR
     manifest = base / "manifest.jsonl"
-    prev_hmac = "0" * 64
-    if manifest.exists():
-        lines = [ln for ln in manifest.read_text(encoding="utf-8").splitlines() if ln.strip()]
-        if lines:
-            prev_hmac = json.loads(lines[-1]).get("chain_hmac", prev_hmac)
-    rec = dict(payload, prev_hmac=prev_hmac)
-    canonical = json.dumps(rec, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    rec["chain_hmac"] = hmac.new(_get_manifest_key(base), canonical, hashlib.sha256).hexdigest()
-    with manifest.open("a", encoding="utf-8") as mf:
-        mf.write(json.dumps(rec) + "\n")
+    with chain_exclusive_lock(manifest):
+        prev_hmac = "0" * 64
+        if manifest.exists():
+            lines = [ln for ln in manifest.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            if lines:
+                prev_hmac = json.loads(lines[-1]).get("chain_hmac", prev_hmac)
+        rec = dict(payload, prev_hmac=prev_hmac)
+        canonical = json.dumps(rec, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        rec["chain_hmac"] = hmac.new(_get_manifest_key(base), canonical, hashlib.sha256).hexdigest()
+        with manifest.open("a", encoding="utf-8") as mf:
+            mf.write(json.dumps(rec) + "\n")
+            mf.flush()
+            os.fsync(mf.fileno())
     try:
         os.chmod(manifest, 0o600)
     except OSError:
@@ -231,26 +235,27 @@ def verify_evidence_manifest(evidence_dir: Path | None = None) -> tuple[bool, st
     if not manifest.exists():
         return True, "empty"
     try:
-        key_path = _manifest_key_path(target_dir)
-        if not key_path.exists() and (target_dir / ".manifest_key").exists():
-            key_path = target_dir / ".manifest_key"
-        key = key_path.read_bytes()
-        entries = [json.loads(ln) for ln in manifest.read_text(encoding="utf-8").splitlines() if ln.strip()]
-        pruned = {fn for e in entries if e.get("event") == "PRUNE_CHECKPOINT" for fn in e.get("pruned_files", [])}
-        prev_hmac = "0" * 64
-        for idx, entry in enumerate(entries, 1):
-            claimed = entry.pop("chain_hmac", "")
-            if entry.get("prev_hmac") != prev_hmac:
-                return False, f"Broken chain link at record {idx}"
-            canonical = json.dumps(entry, sort_keys=True, separators=(",", ":")).encode("utf-8")
-            if not hmac.compare_digest(claimed, hmac.new(key, canonical, hashlib.sha256).hexdigest()):
-                return False, f"HMAC tamper detected at record {idx}"
-            if entry.get("event", "PCAP_CAPTURED") == "PCAP_CAPTURED" and entry.get("filename") not in pruned:
-                pf = target_dir / entry.get("filename", "")
-                if not pf.exists() or hashlib.sha256(pf.read_bytes()).hexdigest() != entry.get("sha256"):
-                    return False, f"PCAP missing or hash mismatch at record {idx}"
-            prev_hmac = claimed
-        return True, "verified"
+        with chain_exclusive_lock(manifest):
+            key_path = _manifest_key_path(target_dir)
+            if not key_path.exists() and (target_dir / ".manifest_key").exists():
+                key_path = target_dir / ".manifest_key"
+            key = key_path.read_bytes()
+            entries = [json.loads(ln) for ln in manifest.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            pruned = {fn for e in entries if e.get("event") == "PRUNE_CHECKPOINT" for fn in e.get("pruned_files", [])}
+            prev_hmac = "0" * 64
+            for idx, entry in enumerate(entries, 1):
+                claimed = entry.pop("chain_hmac", "")
+                if entry.get("prev_hmac") != prev_hmac:
+                    return False, f"Broken chain link at record {idx}"
+                canonical = json.dumps(entry, sort_keys=True, separators=(",", ":")).encode("utf-8")
+                if not hmac.compare_digest(claimed, hmac.new(key, canonical, hashlib.sha256).hexdigest()):
+                    return False, f"HMAC tamper detected at record {idx}"
+                if entry.get("event", "PCAP_CAPTURED") == "PCAP_CAPTURED" and entry.get("filename") not in pruned:
+                    pf = target_dir / entry.get("filename", "")
+                    if not pf.exists() or hashlib.sha256(pf.read_bytes()).hexdigest() != entry.get("sha256"):
+                        return False, f"PCAP missing or hash mismatch at record {idx}"
+                prev_hmac = claimed
+            return True, "verified"
     except Exception as exc:
         return False, f"Manifest verification error: {exc}"
 

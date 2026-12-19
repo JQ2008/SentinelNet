@@ -1,0 +1,41 @@
+from contextlib import contextmanager
+from pathlib import Path
+import fcntl
+import os
+import threading
+import time
+
+_CHAIN_THREAD_LOCKS: dict[str, threading.Lock] = {}
+_CHAIN_REGISTRY_LOCK = threading.Lock()
+
+
+def _thread_lock_for(path: Path) -> threading.Lock:
+    key = str(path.resolve())
+    with _CHAIN_REGISTRY_LOCK:
+        return _CHAIN_THREAD_LOCKS.setdefault(key, threading.Lock())
+
+
+@contextmanager
+def chain_exclusive_lock(target_path: Path, timeout_s: float = 5.0):
+    lock_path = target_path.parent / f".{target_path.name}.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    t_lock = _thread_lock_for(lock_path)
+    deadline = time.monotonic() + timeout_s
+
+    with t_lock:
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"Timed out waiting for chain lock: {lock_path}")
+                    time.sleep(0.01)
+            try:
+                yield lock_path
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
