@@ -1,6 +1,6 @@
-# SentinelNet v2.9.5
+# SentinelNet v2.9.6-dev
 
-![Version](https://img.shields.io/badge/version-2.9.5-blue) ![Tests](https://img.shields.io/badge/tests-40%20passed-brightgreen) ![Python](https://img.shields.io/badge/python-3.10%2B-blue)
+![Version](https://img.shields.io/badge/version-2.9.6_dev-blue) ![Python](https://img.shields.io/badge/python-3.10%2B-blue)
 
 A lightweight, cross-platform **Host Intrusion Detection System (IDS), Low-Interaction Protocol Emulator Suite, Forensic Packet Recorder & Local Web SOC** built in Python for **Linux and Windows**.
 
