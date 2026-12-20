@@ -1,10 +1,32 @@
 # Changelog
 
 All notable security, reliability, and feature updates to **SentinelNet** are documented in this file.
+## [v2.9.6] - 2026-12-19
+### HMAC Audit Integrity & Cross-Platform Locking
+
+- **HMAC-SHA-256 Audit Chains (`src/audit_chain.py`, `src/web.py`):** Added optional keyed HMAC-SHA-256 audit-chain protection, minimum 32-byte key validation, authenticated chain metadata, duplicate-key rejection, and strict verification options.
+- **Cross-Platform Concurrency Protection (`src/chain_lock.py`):** Added thread and process locking for Unix and Windows, including lock timeouts.
+- **Tamper Detection & Durable Writes (`src/web.py`):** Verify the existing audit chain before appending records, protect concurrent writes, and flush and synchronize audit data to disk.
+- **Legacy Compatibility:** Retained support for legacy SHA-256 audit records when permissive verification is configured.
+- **Release Verification:** Fresh installation from the release ZIP completed successfully; all 58 tests passed and `pip check` reported no broken requirements.
+
+## [v2.9.1] - 2026-12-18
+
+### Security & Integrity
+- Added lock-protected SHA-256 hash chaining (`prev_hash` and `entry_hash`) to `ADMIN_AUDIT_FILE` writes in `src/web.py`, along with `verify_admin_audit_chain()` to detect payload tampering, broken links, or malformed JSON lines while preserving `OSError` surfacing on write failures.
+- Added bounded `limit` (`1..1000`) and `offset` (`>= 0`) FastAPI `Query` validation to `/api/alerts` and `/api/report` in `src/web.py`, returning `total_matching`, `offset`, `limit`, and `has_more` metadata to prevent unbounded response payloads.
+
+### Fixed
+- Ensured `/api/alerts` returns the paginated `paged_alerts` slice rather than an unpaged alert list when pagination parameters are supplied.
+
+### Tests
+- Added `test_admin_audit_chain_verifies_and_detects_tampering` and `test_alerts_and_report_pagination_bounds` in `tests/test_security.py` covering tamper detection, offset-past-end handling, report count preservation, and HTTP `422` validation on out-of-range query parameters.
+
 
 ## [v2.9.0] - 2026-12-18
 ### Crash Durability, Honeypot Readiness & Unified Health
 - **Crash Durability & Readiness Checks (`src/responder.py`, `src/honeypot.py`, `src/cli.py`):** Added startup preflight validation, honeypot readiness checks, and a unified service health model.
+
 
 ## [v2.8.2] - 2026-12-18
 ### Forensics, Memory Minimization & Admin Audit Trail
@@ -64,16 +86,3 @@ All notable security, reliability, and feature updates to **SentinelNet** are do
 ## [v2.0.0] - 2026-12-17
 ### Initial Security & Architecture Release
 - Event-driven firewall watcher, per-session block deduplication, shared IP allowlisting, default credential redaction (`[REDACTED]`), per-label Shannon entropy DNS tunneling detection, source-filtered `.pcap` evidence captures, and localhost-bound SSH/HTTP/Telnet protocol emulators.
-
-## [2.9.1] - 2026-12-18
-
-### Security & Integrity
-- Added lock-protected SHA-256 hash chaining (`prev_hash` and `entry_hash`) to `ADMIN_AUDIT_FILE` writes in `src/web.py`, along with `verify_admin_audit_chain()` to detect payload tampering, broken links, or malformed JSON lines while preserving `OSError` surfacing on write failures.
-- Added bounded `limit` (`1..1000`) and `offset` (`>= 0`) FastAPI `Query` validation to `/api/alerts` and `/api/report` in `src/web.py`, returning `total_matching`, `offset`, `limit`, and `has_more` metadata to prevent unbounded response payloads.
-
-### Fixed
-- Ensured `/api/alerts` returns the paginated `paged_alerts` slice rather than an unpaged alert list when pagination parameters are supplied.
-
-### Tests
-- Added `test_admin_audit_chain_verifies_and_detects_tampering` and `test_alerts_and_report_pagination_bounds` in `tests/test_security.py` covering tamper detection, offset-past-end handling, report count preservation, and HTTP `422` validation on out-of-range query parameters.
-

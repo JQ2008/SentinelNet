@@ -63,7 +63,7 @@ def test_missing_key_fails_closed() -> None:
         prev_hash=GENESIS_PREV_HASH,
         chain_mode="hmac-sha256",
         active_key_id="k-missing",
-        keyring={"k-missing": b"secret-value"},
+        keyring={"k-missing": b"s" * 32},
     )
 
     ok, reason = verify_chain([signed], keyring={}, strict_keyed=True)
@@ -72,7 +72,7 @@ def test_missing_key_fails_closed() -> None:
 
 
 def test_tampered_payload_fails_verification() -> None:
-    keyring = {"k1": b"super-secret-key"}
+    keyring = {"k1": b"s" * 32}
     signed = sign_entry(
         {"seq": 1, "action": "grant_admin", "target": "user-a"},
         prev_hash=GENESIS_PREV_HASH,
@@ -93,9 +93,40 @@ def test_sign_entry_requires_active_key_id_for_hmac() -> None:
 
 
 def test_parse_hmac_keyring_and_reject_malformed() -> None:
-    encoded = f"k1:{_b64(b'alpha')},k2:{_b64(b'beta')}"
+    key1 = b"a" * 32
+    key2 = b"b" * 32
+    encoded = f"k1:{_b64(key1)},k2:{_b64(key2)}"
     parsed = parse_hmac_keyring(encoded)
-    assert parsed == {"k1": b"alpha", "k2": b"beta"}
+    assert parsed == {"k1": key1, "k2": key2}
 
     with pytest.raises(AuditChainError):
         parse_hmac_keyring("k1:not-valid-base64!!!")
+
+
+def test_key_id_tampering_fails_verification() -> None:
+    keyring = {"k1": b"a" * 32, "k2": b"b" * 32}
+    signed = sign_entry({"seq": 1}, prev_hash=GENESIS_PREV_HASH,
+                        chain_mode="hmac-sha256", active_key_id="k1", keyring=keyring)
+    tampered = dict(signed, key_id="k2")
+    ok, reason = verify_chain([tampered], keyring=keyring, strict_keyed=True)
+    assert not ok and "digest verification failed" in reason
+
+
+def test_chain_mode_downgrade_fails_verification() -> None:
+    keyring = {"k1": b"a" * 32}
+    signed = sign_entry({"seq": 1}, prev_hash=GENESIS_PREV_HASH,
+                        chain_mode="hmac-sha256", active_key_id="k1", keyring=keyring)
+    tampered = dict(signed, chain_mode="sha256")
+    ok, _ = verify_chain([tampered], keyring=keyring, strict_keyed=False)
+    assert not ok
+
+
+def test_duplicate_key_ids_rejected() -> None:
+    encoded = f"k1:{_b64(b'a' * 32)},k1:{_b64(b'b' * 32)}"
+    with pytest.raises(AuditChainError, match="Duplicate"):
+        parse_hmac_keyring(encoded)
+
+
+def test_short_hmac_keys_rejected() -> None:
+    with pytest.raises(AuditChainError, match="at least 32 bytes"):
+        parse_hmac_keyring(f"k1:{_b64(b'short')}")

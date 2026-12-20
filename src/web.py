@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 import os
 from src.chain_lock import chain_exclusive_lock
+from src.audit_chain import AuditChainError, parse_hmac_keyring, sign_entry, compute_entry_digest, strict_keyed_enabled
 from fastapi import Query, Cookie, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -215,6 +216,17 @@ def _read_last_audit_hash(audit_file: Path) -> str:
         pass
     return "GENESIS"
 
+def _audit_key_config() -> tuple[dict[str, bytes], str | None, bool]:
+    keyring = parse_hmac_keyring()
+    active_key_id = os.environ.get("AUDIT_HMAC_ACTIVE_KEY_ID", "").strip() or None
+    strict = strict_keyed_enabled()
+    if active_key_id and active_key_id not in keyring:
+        raise AuditChainError(f"Active audit HMAC key {active_key_id!r} is not configured")
+    if strict and not active_key_id:
+        raise AuditChainError("AUDIT_CHAIN_STRICT_KEYED requires AUDIT_HMAC_ACTIVE_KEY_ID")
+    return keyring, active_key_id, strict
+
+
 def verify_admin_audit_chain(audit_file: Path | None = None) -> tuple[bool, str]:
     target = audit_file or ADMIN_AUDIT_FILE
     if not target.exists():
@@ -222,8 +234,9 @@ def verify_admin_audit_chain(audit_file: Path | None = None) -> tuple[bool, str]
     prev_hash = "GENESIS"
     try:
         lines = [ln for ln in target.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    except OSError as exc:
-        return False, f"unreadable: {exc}"
+        keyring, _, strict = _audit_key_config()
+    except (OSError, AuditChainError) as exc:
+        return False, f"audit configuration/read error: {exc}"
     for idx, line in enumerate(lines, start=1):
         try:
             record = json.loads(line)
@@ -231,21 +244,38 @@ def verify_admin_audit_chain(audit_file: Path | None = None) -> tuple[bool, str]
             return False, f"corrupt json at line {idx}"
         if not isinstance(record, dict):
             return False, f"invalid record type at line {idx}"
-        claimed_prev = record.get("prev_hash")
-        claimed_hash = record.get("entry_hash")
-        if claimed_prev != prev_hash:
+        if record.get("prev_hash") != prev_hash:
             return False, f"broken prev_hash link at line {idx}"
-        body = {k: v for k, v in record.items() if k != "entry_hash"}
-        expected = _compute_audit_entry_hash(body, prev_hash)
-        if not isinstance(claimed_hash, str) or not hmac.compare_digest(claimed_hash, expected):
+        mode = record.get("chain_mode")
+        if mode is None:
+            if strict:
+                return False, f"legacy unkeyed record rejected in strict mode at line {idx}"
+            body = {k: v for k, v in record.items() if k != "entry_hash"}
+            expected = _compute_audit_entry_hash(body, prev_hash)
+        else:
+            if mode not in {"sha256", "hmac-sha256"}:
+                return False, f"unsupported chain mode at line {idx}"
+            if strict and mode != "hmac-sha256":
+                return False, f"non-keyed record rejected in strict mode at line {idx}"
+            try:
+                expected = compute_entry_digest(record, chain_mode=mode, prev_hash=prev_hash,
+                                                key_id=record.get("key_id"), keyring=keyring)
+            except AuditChainError as exc:
+                return False, f"line {idx}: {exc}"
+        claimed = record.get("entry_hash")
+        if not isinstance(claimed, str) or not hmac.compare_digest(claimed, expected):
             return False, f"hash mismatch at line {idx}"
-        prev_hash = claimed_hash
+        prev_hash = claimed
     return True, f"verified {len(lines)} entries"
+
 
 def _record_admin_audit(action: str, client_ip: str = "local", target: str = "", outcome: str = "ok") -> None:
     try:
         with _AUDIT_CHAIN_LOCK, chain_exclusive_lock(ADMIN_AUDIT_FILE):
             ADMIN_AUDIT_FILE.parent.mkdir(parents=True, exist_ok=True)
+            ok, detail = verify_admin_audit_chain(ADMIN_AUDIT_FILE)
+            if not ok:
+                raise RuntimeError(f"Refusing to append to invalid admin audit chain: {detail}")
             prev_hash = _read_last_audit_hash(ADMIN_AUDIT_FILE)
             entry = {
                 "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -253,18 +283,27 @@ def _record_admin_audit(action: str, client_ip: str = "local", target: str = "",
                 "client_ip": str(client_ip)[:64],
                 "target": str(target)[:128],
                 "outcome": str(outcome)[:64],
-                "prev_hash": prev_hash,
             }
-            entry["entry_hash"] = _compute_audit_entry_hash({k: v for k, v in entry.items() if k != "entry_hash"}, prev_hash)
+            keyring, active_key_id, strict = _audit_key_config()
+            if active_key_id:
+                signed = sign_entry(entry, prev_hash=prev_hash, chain_mode="hmac-sha256",
+                                    active_key_id=active_key_id, keyring=keyring)
+            elif strict:
+                raise AuditChainError("Strict keyed mode requires an active HMAC key")
+            else:
+                # Preserve the historic on-disk format until keyed mode is explicitly configured.
+                entry["prev_hash"] = prev_hash
+                entry["entry_hash"] = _compute_audit_entry_hash(entry, prev_hash)
+                signed = entry
             with ADMIN_AUDIT_FILE.open("a", encoding="utf-8") as af:
-                af.write(json.dumps(entry) + "\n")
+                af.write(json.dumps(signed, sort_keys=True) + "\n")
                 af.flush()
                 os.fsync(af.fileno())
             try:
                 os.chmod(ADMIN_AUDIT_FILE, 0o600)
             except OSError:
                 pass
-    except OSError as exc:
+    except (OSError, AuditChainError) as exc:
         raise RuntimeError(f"Failed to write admin audit log: {exc}") from exc
 
 @app.post("/api/login")
