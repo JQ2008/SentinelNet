@@ -4,6 +4,7 @@ import hmac
 import json
 import logging
 import math
+import stat
 import os
 import re
 import secrets
@@ -155,15 +156,104 @@ def _packet_matches_ip(pkt, target_ip: str) -> bool:
 def _manifest_key_path(target_dir: Path | None = None) -> Path:
     return (target_dir or EVIDENCE_DIR).parent / ".manifest_key"
 
+def _verify_evidence_manifest_unlocked(
+    target_dir: Path, manifest: Path
+) -> tuple[bool, str, str]:
+    """Verify the evidence manifest HMAC chain and referenced PCAP files.
+
+    The caller must hold the manifest's exclusive lock.
+    """
+    key = _get_manifest_key(target_dir, allow_create=False)
+    try:
+        raw_lines = manifest.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError) as exc:
+        return False, f"Unable to read evidence manifest: {exc}", "0" * 64
+
+    entries = []
+    for idx, line in enumerate(raw_lines, 1):
+        if not line.strip():
+            continue
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            return False, f"Corrupt JSON at record {idx}", "0" * 64
+        if not isinstance(entry, dict):
+            return False, f"Invalid record format at record {idx}", "0" * 64
+        entries.append(entry)
+
+    pruned = {
+        filename
+        for entry in entries
+        if entry.get("event") == "PRUNE_CHECKPOINT"
+        for filename in entry.get("pruned_files", [])
+        if isinstance(filename, str)
+    }
+    prev_hmac = "0" * 64
+
+    for idx, original in enumerate(entries, 1):
+        entry = dict(original)
+        claimed = entry.pop("chain_hmac", "")
+        if entry.get("prev_hmac") != prev_hmac:
+            return False, f"Broken chain link at record {idx}", prev_hmac
+
+        canonical = json.dumps(
+            entry, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+        expected = hmac.new(key, canonical, hashlib.sha256).hexdigest()
+        if not isinstance(claimed, str) or not hmac.compare_digest(claimed, expected):
+            return False, f"HMAC tamper detected at record {idx}", prev_hmac
+
+        if entry.get("event", "PCAP_CAPTURED") == "PCAP_CAPTURED":
+            filename = entry.get("filename", "")
+            if filename not in pruned:
+                if not filename or Path(filename).name != filename:
+                    return False, f"Invalid evidence filename at record {idx}", prev_hmac
+                pcap_file = target_dir / filename
+                fd = None
+                try:
+                    path_stat = pcap_file.lstat()
+                    if not stat.S_ISREG(path_stat.st_mode):
+                        return False, f"PCAP is not a regular file (symlink rejected) at record {idx}", prev_hmac
+
+                    flags = os.O_RDONLY
+                    if hasattr(os, "O_NOFOLLOW"):
+                        flags |= os.O_NOFOLLOW
+                    fd = os.open(pcap_file, flags)
+
+                    file_stat = os.fstat(fd)
+                    if not stat.S_ISREG(file_stat.st_mode):
+                        return False, f"PCAP is not a regular file at record {idx}", prev_hmac
+                    if (
+                        path_stat.st_ino and file_stat.st_ino
+                        and (path_stat.st_dev, path_stat.st_ino)
+                        != (file_stat.st_dev, file_stat.st_ino)
+                    ):
+                        return False, f"PCAP changed during verification at record {idx}", prev_hmac
+
+                    with os.fdopen(fd, "rb") as pcap_handle:
+                        fd = None
+                        digest = hashlib.sha256(pcap_handle.read()).hexdigest()
+                except OSError:
+                    return False, f"PCAP missing or unreadable at record {idx}", prev_hmac
+                finally:
+                    if fd is not None:
+                        os.close(fd)
+                if digest != entry.get("sha256"):
+                    return False, f"PCAP missing or hash mismatch at record {idx}", prev_hmac
+
+        prev_hmac = claimed
+
+    return True, "verified", prev_hmac
+
 def _append_manifest_record(payload: dict, target_dir: Path | None = None) -> None:
     base = target_dir or EVIDENCE_DIR
     manifest = base / "manifest.jsonl"
     with chain_exclusive_lock(manifest):
         prev_hmac = "0" * 64
         if manifest.exists():
-            lines = [ln for ln in manifest.read_text(encoding="utf-8").splitlines() if ln.strip()]
-            if lines:
-                prev_hmac = json.loads(lines[-1]).get("chain_hmac", prev_hmac)
+            ok, detail, prev_hmac = _verify_evidence_manifest_unlocked(base, manifest)
+            if not ok:
+                raise RuntimeError(f"Refusing to append to invalid evidence manifest: {detail}")
         rec = dict(payload, prev_hmac=prev_hmac)
         canonical = json.dumps(rec, sort_keys=True, separators=(",", ":")).encode("utf-8")
         rec["chain_hmac"] = hmac.new(_get_manifest_key(base), canonical, hashlib.sha256).hexdigest()
@@ -199,21 +289,90 @@ def enforce_pcap_limits() -> None:
                 "event": "PRUNE_CHECKPOINT",
                 "pruned_files": sorted(p.name for p in to_remove),
             })
-        except (OSError, json.JSONDecodeError):
+        except (OSError, json.JSONDecodeError, RuntimeError) as exc:
+            print(f"[WARNING] Evidence pruning skipped: {exc}")
             return
         for oldest in to_remove:
             oldest.unlink(missing_ok=True)
 
-def _get_manifest_key(target_dir: Path | None = None) -> bytes:
+def _get_manifest_key(
+    target_dir: Path | None = None, *, allow_create: bool = True
+) -> bytes:
     key_file = _manifest_key_path(target_dir)
-    if not key_file.exists():
+
+    if (
+        not key_file.exists()
+        and target_dir is not None
+        and (target_dir / ".manifest_key").exists()
+    ):
+        key_file = target_dir / ".manifest_key"
+
+    with chain_exclusive_lock(key_file):
         key_file.parent.mkdir(parents=True, exist_ok=True)
-        key_file.write_bytes(secrets.token_bytes(32))
+
+        if not key_file.exists() and not key_file.is_symlink():
+            if not allow_create:
+                raise RuntimeError(
+                    "Manifest signing key is missing; refusing to create a replacement"
+                )
+
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            if hasattr(os, "O_NOFOLLOW"):
+                flags |= os.O_NOFOLLOW
+
+            try:
+                fd = os.open(key_file, flags, 0o600)
+            except FileExistsError:
+                pass
+            else:
+                try:
+                    key = secrets.token_bytes(32)
+                    with os.fdopen(fd, "wb") as key_handle:
+                        fd = -1
+                        key_handle.write(key)
+                        key_handle.flush()
+                        os.fsync(key_handle.fileno())
+                finally:
+                    if fd >= 0:
+                        os.close(fd)
+
+        if key_file.is_symlink():
+            raise RuntimeError("Manifest key must be a regular file, not a symlink")
+
+        flags = os.O_RDONLY
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+
         try:
-            os.chmod(key_file, 0o600)
-        except OSError:
-            pass
-    return key_file.read_bytes()
+            fd = os.open(key_file, flags)
+        except OSError as exc:
+            raise RuntimeError(f"Unable to safely open manifest key: {exc}") from exc
+
+        try:
+            file_stat = os.fstat(fd)
+
+            if not stat.S_ISREG(file_stat.st_mode):
+                raise RuntimeError("Manifest key must be a regular file")
+
+            with os.fdopen(fd, "rb") as key_handle:
+                fd = -1
+                key = key_handle.read(33)
+
+            if len(key) != 32:
+                raise RuntimeError("Manifest key must contain exactly 32 bytes")
+
+            if os.name == "posix":
+                mode = stat.S_IMODE(file_stat.st_mode)
+                if mode & 0o077:
+                    raise RuntimeError(
+                        "Manifest key permissions are too permissive; expected 0600"
+                    )
+        finally:
+            if fd >= 0:
+                os.close(fd)
+
+        return key
+
 
 def _record_evidence_manifest(pcap_path: Path, alert_type: str, src_ip: str, pkt_count: int) -> None:
     try:
@@ -226,8 +385,9 @@ def _record_evidence_manifest(pcap_path: Path, alert_type: str, src_ip: str, pkt
             "source_ip": src_ip,
             "packet_count": pkt_count,
         })
-    except (OSError, json.JSONDecodeError):
-        pass
+    except (OSError, json.JSONDecodeError, RuntimeError) as exc:
+        print(f"[WARNING] Evidence manifest recording failed: {exc}")
+
 
 def verify_evidence_manifest(evidence_dir: Path | None = None) -> tuple[bool, str]:
     target_dir = evidence_dir or EVIDENCE_DIR
@@ -236,28 +396,11 @@ def verify_evidence_manifest(evidence_dir: Path | None = None) -> tuple[bool, st
         return True, "empty"
     try:
         with chain_exclusive_lock(manifest):
-            key_path = _manifest_key_path(target_dir)
-            if not key_path.exists() and (target_dir / ".manifest_key").exists():
-                key_path = target_dir / ".manifest_key"
-            key = key_path.read_bytes()
-            entries = [json.loads(ln) for ln in manifest.read_text(encoding="utf-8").splitlines() if ln.strip()]
-            pruned = {fn for e in entries if e.get("event") == "PRUNE_CHECKPOINT" for fn in e.get("pruned_files", [])}
-            prev_hmac = "0" * 64
-            for idx, entry in enumerate(entries, 1):
-                claimed = entry.pop("chain_hmac", "")
-                if entry.get("prev_hmac") != prev_hmac:
-                    return False, f"Broken chain link at record {idx}"
-                canonical = json.dumps(entry, sort_keys=True, separators=(",", ":")).encode("utf-8")
-                if not hmac.compare_digest(claimed, hmac.new(key, canonical, hashlib.sha256).hexdigest()):
-                    return False, f"HMAC tamper detected at record {idx}"
-                if entry.get("event", "PCAP_CAPTURED") == "PCAP_CAPTURED" and entry.get("filename") not in pruned:
-                    pf = target_dir / entry.get("filename", "")
-                    if not pf.exists() or hashlib.sha256(pf.read_bytes()).hexdigest() != entry.get("sha256"):
-                        return False, f"PCAP missing or hash mismatch at record {idx}"
-                prev_hmac = claimed
-            return True, "verified"
+            ok, detail, _ = _verify_evidence_manifest_unlocked(target_dir, manifest)
+            return ok, detail
     except Exception as exc:
         return False, f"Manifest verification error: {exc}"
+
 
 def get_evidence_health(evidence_dir: Path | None = None) -> dict:
     target_dir = evidence_dir or EVIDENCE_DIR

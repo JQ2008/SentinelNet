@@ -1,5 +1,6 @@
 import concurrent.futures
 import json
+import os
 import re
 import socket
 import threading
@@ -20,9 +21,10 @@ from src import cli, correlator, detector, enrichment, honeypot, responder, web
 @pytest.mark.scapy
 def test_port_scan_detection(tmp_path, monkeypatch):
     log_file = tmp_path / "alerts.jsonl"
+    evidence_dir = tmp_path / "evidence"
     monkeypatch.setattr(detector, "LOG_FILE", log_file)
+    monkeypatch.setattr(detector, "EVIDENCE_DIR", evidence_dir)
     detector.reset_port_history()
-
     for port in range(5000, 5012):
         pkt = IP(src="192.168.1.99", dst="192.168.1.10") / TCP(dport=port, flags="S")
         detector.analyze_packet(pkt)
@@ -33,8 +35,12 @@ def test_port_scan_detection(tmp_path, monkeypatch):
     assert alerts[0]["source_ip"] == "192.168.1.99"
 
 @pytest.mark.scapy
+
+
 def test_arp_spoof_detection_and_baseline_pinning(tmp_path, monkeypatch):
     log_file = tmp_path / "alerts.jsonl"
+    evidence_dir = tmp_path / "evidence"
+    monkeypatch.setattr(detector, "EVIDENCE_DIR", evidence_dir)
     monkeypatch.setattr(detector, "LOG_FILE", log_file)
     detector.arp_table.clear()
     detector.last_alerted.clear()
@@ -140,7 +146,7 @@ def test_web_soc_session_login_simulation_separation_and_filtering(tmp_path, mon
     monkeypatch.setattr(web, "LOG_FILE", log_file)
     monkeypatch.setattr(detector, "LOG_FILE", log_file)
     monkeypatch.setattr(detector, "EVIDENCE_DIR", evidence_dir)
-
+    monkeypatch.setattr(web, "ADMIN_AUDIT_FILE", tmp_path / "admin_audit.jsonl")
     client = TestClient(web.app)
     # Unauthenticated root serves login form and never leaks SESSION_TOKEN
     unauth_home = client.get("/")
@@ -248,7 +254,8 @@ def test_concurrent_firewall_cap_and_confidence_gating(tmp_path, monkeypatch):
     assert cli.evaluate_alert_response({"type": "HONEYPOT_HIT", "source_ip": "198.51.100.60", "payload": "<empty>"}, dry_run=True) == "CONFIDENCE_HOLD"
     assert cli.evaluate_alert_response({"type": "DNS_TUNNEL", "source_ip": "198.51.100.61"}, dry_run=True) == "CONFIDENCE_HOLD"
 
-def test_web_soc_enforces_session_auth_cache_headers_and_negative_ttl():
+def test_web_soc_enforces_session_auth_cache_headers_and_negative_ttl(tmp_path, monkeypatch):
+    monkeypatch.setattr(web, "ADMIN_AUDIT_FILE", tmp_path / "admin_audit.jsonl")
     client = TestClient(web.app)
     r_alerts = client.get("/api/alerts")
     assert r_alerts.status_code == 403
@@ -356,7 +363,8 @@ def test_threat_intel_expiration_evaluated_dynamically(tmp_path, monkeypatch):
     assert enrichment.lookup_ip_tags("93.184.216.34", path=feed, now=1000.0) == ["TEMP_BAD"]
     assert enrichment.lookup_ip_tags("93.184.216.34", path=feed, now=2000.0) == []
 
-def test_honeypot_get_probe_held_and_web_session_logout():
+def test_honeypot_get_probe_held_and_web_session_logout(tmp_path, monkeypatch):
+    monkeypatch.setattr(web, "ADMIN_AUDIT_FILE", tmp_path / "admin_audit.jsonl")
     cli.reset_response_state()
     assert cli.evaluate_alert_response({"type": "HONEYPOT_HIT", "source_ip": "93.184.216.70", "payload": "GET / HTTP/1.1"}, dry_run=True) == "CONFIDENCE_HOLD"
     assert cli.evaluate_alert_response({"type": "HONEYPOT_HIT", "source_ip": "93.184.216.71", "payload": "POST /login HTTP/1.1 | creds=password=[REDACTED]", "credential_attempt": True}, dry_run=True) == "DRY_RUN_BLOCK"
@@ -511,7 +519,9 @@ def test_firewall_backend_persists_across_backend_changes(tmp_path, monkeypatch)
 @pytest.mark.scapy
 def test_dns_tunnel_alert_redacts_high_entropy_label_by_default(tmp_path, monkeypatch):
     log_file = tmp_path / "alerts.jsonl"
+    evidence_dir = tmp_path / "evidence"
     monkeypatch.setattr(detector, "LOG_FILE", log_file)
+    monkeypatch.setattr(detector, "EVIDENCE_DIR", evidence_dir)
     monkeypatch.setattr(detector, "RAW_DNS_LOGGING", False)
     detector.last_alerted.clear()
 
@@ -765,6 +775,106 @@ def test_honeypot_strict_startup_reports_port_collision():
         honeypot.stop_all_honeypots()
         blocker.close()
 
+def test_manifest_key_rejects_invalid_length(tmp_path):
+    evidence_dir = tmp_path / "evidence"
+    key_file = tmp_path / ".manifest_key"
+    key_file.write_bytes(b"too-short")
+
+    with pytest.raises(RuntimeError, match="exactly 32 bytes"):
+        detector._get_manifest_key(evidence_dir)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permission test")
+def test_manifest_key_rejects_permissive_permissions(tmp_path):
+    evidence_dir = tmp_path / "evidence"
+    key_file = tmp_path / ".manifest_key"
+    key_file.write_bytes(b"K" * 32)
+    key_file.chmod(0o644)
+
+    with pytest.raises(RuntimeError, match="permissions are too permissive"):
+        detector._get_manifest_key(evidence_dir)
+
+
+def test_manifest_key_rejects_symlink(tmp_path):
+    evidence_dir = tmp_path / "evidence"
+    key_file = tmp_path / ".manifest_key"
+    target = tmp_path / "external_key"
+    target.write_bytes(b"K" * 32)
+
+    try:
+        key_file.symlink_to(target)
+    except (OSError, NotImplementedError):
+        pytest.skip("Symlinks are unavailable")
+
+    with pytest.raises(RuntimeError, match="not a symlink"):
+        detector._get_manifest_key(evidence_dir)
+
+
+def test_existing_manifest_with_missing_key_fails_closed(tmp_path):
+    evidence_dir = tmp_path / "evidence"
+    evidence_dir.mkdir()
+
+    detector._append_manifest_record(
+        {"timestamp": "t1", "event": "TEST"}, evidence_dir
+    )
+
+    manifest = evidence_dir / "manifest.jsonl"
+    key_file = tmp_path / ".manifest_key"
+    assert manifest.exists()
+    assert key_file.exists()
+
+    key_file.unlink()
+
+    ok, detail = detector.verify_evidence_manifest(evidence_dir)
+
+    assert ok is False
+    assert "key is missing" in detail.lower()
+    assert not key_file.exists()
+
+
+
+def test_manifest_rejects_pcap_symlink(tmp_path):
+    evidence_dir = tmp_path / "evidence"
+    evidence_dir.mkdir()
+
+    pcap = evidence_dir / "capture.pcap"
+    pcap.write_bytes(b"legitimate capture")
+    detector._append_manifest_record(
+        {
+            "timestamp": "t1",
+            "event": "PCAP_CAPTURED",
+            "filename": pcap.name,
+            "sha256": __import__("hashlib").sha256(pcap.read_bytes()).hexdigest(),
+        },
+        evidence_dir,
+    )
+
+    outside_file = tmp_path / "outside.pcap"
+    outside_file.write_bytes(pcap.read_bytes())
+    pcap.unlink()
+
+    try:
+        pcap.symlink_to(outside_file)
+    except (OSError, NotImplementedError):
+        pytest.skip("Symlinks are unavailable")
+
+    ok, detail = detector.verify_evidence_manifest(evidence_dir)
+
+    assert ok is False
+    assert "symlink" in detail.lower()
+
+
+def test_manifest_append_refuses_corrupt_existing_chain(tmp_path):
+    evidence_dir = tmp_path / "evidence"
+    evidence_dir.mkdir()
+    detector._append_manifest_record({"timestamp": "t1", "event": "TEST"}, evidence_dir)
+    manifest = evidence_dir / "manifest.jsonl"
+    record = json.loads(manifest.read_text(encoding="utf-8").splitlines()[0])
+    record["event"] = "TAMPERED"
+    manifest.write_text(json.dumps(record) + "\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="Refusing to append"):
+        detector._append_manifest_record({"timestamp": "t2", "event": "SHOULD_NOT_APPEND"}, evidence_dir)
+    assert len(manifest.read_text(encoding="utf-8").splitlines()) == 1
 
 def test_admin_audit_chain_verifies_and_detects_tampering(tmp_path, monkeypatch):
     audit_file = tmp_path / "admin_audit.jsonl"
@@ -809,6 +919,100 @@ def test_admin_audit_chain_verifies_and_detects_tampering(tmp_path, monkeypatch)
     ok, detail = web.verify_admin_audit_chain(corrupt_file)
     assert ok is False
     assert "corrupt json" in detail
+
+
+def test_admin_audit_hmac_mode_and_metadata_tampering(tmp_path, monkeypatch):
+    audit_file = tmp_path / "admin_audit_hmac.jsonl"
+    monkeypatch.setattr(web, "ADMIN_AUDIT_FILE", audit_file)
+    key = b"k" * 32
+    import base64
+    monkeypatch.setenv("AUDIT_HMAC_KEYS", "active:" + base64.b64encode(key).decode("ascii") + ",other:" + base64.b64encode(b"z" * 32).decode("ascii"))
+    monkeypatch.setenv("AUDIT_HMAC_ACTIVE_KEY_ID", "active")
+    monkeypatch.setenv("AUDIT_CHAIN_STRICT_KEYED", "true")
+
+    web._record_admin_audit("POLICY_CHANGE", client_ip="127.0.0.1", outcome="ok")
+    ok, detail = web.verify_admin_audit_chain(audit_file)
+    assert ok, detail
+    record = json.loads(audit_file.read_text(encoding="utf-8").splitlines()[0])
+    assert record["chain_mode"] == "hmac-sha256"
+    assert record["key_id"] == "active"
+
+    record["key_id"] = "other"
+    tampered = tmp_path / "tampered_key_id.jsonl"
+    tampered.write_text(json.dumps(record) + "\n", encoding="utf-8")
+    ok, detail = web.verify_admin_audit_chain(tampered)
+    assert not ok
+    assert "hash mismatch" in detail
+
+
+
+def test_admin_audit_rejects_hmac_to_sha256_downgrade(tmp_path, monkeypatch):
+    audit_file = tmp_path / "admin_audit_downgrade.jsonl"
+    monkeypatch.setattr(web, "ADMIN_AUDIT_FILE", audit_file)
+
+    import base64
+    key = b"k" * 32
+    monkeypatch.setenv(
+        "AUDIT_HMAC_KEYS",
+        "active:" + base64.b64encode(key).decode("ascii"),
+    )
+    monkeypatch.setenv("AUDIT_HMAC_ACTIVE_KEY_ID", "active")
+    monkeypatch.setenv("AUDIT_CHAIN_STRICT_KEYED", "false")
+
+    web._record_admin_audit("KEYED_EVENT")
+    keyed = json.loads(audit_file.read_text(encoding="utf-8").splitlines()[0])
+
+    legacy = {
+        "timestamp": "2026-12-21T00:00:00+00:00",
+        "action": "UNKEYED_EVENT",
+        "client_ip": "local",
+        "target": "",
+        "outcome": "ok",
+        "prev_hash": keyed["entry_hash"],
+    }
+    legacy["entry_hash"] = web._compute_audit_entry_hash(
+        {k: v for k, v in legacy.items() if k != "entry_hash"},
+        legacy["prev_hash"],
+    )
+
+    with audit_file.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(legacy, sort_keys=True) + "\n")
+
+    ok, detail = web.verify_admin_audit_chain(audit_file)
+    assert ok is False
+    assert "downgrade" in detail.lower()
+
+
+def test_admin_audit_writer_refuses_hmac_to_legacy_fallback(tmp_path, monkeypatch):
+    audit_file = tmp_path / "admin_audit_no_downgrade.jsonl"
+    monkeypatch.setattr(web, "ADMIN_AUDIT_FILE", audit_file)
+
+    import base64
+    key = b"k" * 32
+    monkeypatch.setenv(
+        "AUDIT_HMAC_KEYS",
+        "active:" + base64.b64encode(key).decode("ascii"),
+    )
+    monkeypatch.setenv("AUDIT_HMAC_ACTIVE_KEY_ID", "active")
+    monkeypatch.setenv("AUDIT_CHAIN_STRICT_KEYED", "false")
+
+    web._record_admin_audit("KEYED_EVENT")
+
+    monkeypatch.setenv("AUDIT_HMAC_ACTIVE_KEY_ID", "")
+
+    with pytest.raises(RuntimeError, match="downgrade"):
+        web._record_admin_audit("SHOULD_NOT_APPEND")
+
+    records = audit_file.read_text(encoding="utf-8").splitlines()
+    assert len(records) == 1
+
+def test_admin_audit_append_refuses_corrupt_existing_chain(tmp_path, monkeypatch):
+    audit_file = tmp_path / "admin_audit_corrupt.jsonl"
+    monkeypatch.setattr(web, "ADMIN_AUDIT_FILE", audit_file)
+    audit_file.write_text('{"not":"a valid chain"}\n', encoding="utf-8")
+    with pytest.raises(RuntimeError, match="Refusing to append"):
+        web._record_admin_audit("SHOULD_NOT_APPEND")
+    assert len(audit_file.read_text(encoding="utf-8").splitlines()) == 1
 
 
 def test_alerts_and_report_pagination_bounds(tmp_path, monkeypatch):
