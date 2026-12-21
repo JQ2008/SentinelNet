@@ -32,7 +32,8 @@ jobs:
           pip install -r requirements.txt pytest httpx
 
       - name: Bytecode compilation check
-        run: python -m py_compile src/*.py tests/*.py
+        run: |
+          python -c "from pathlib import Path; import py_compile; files = list(Path('src').glob('*.py')) + list(Path('tests').glob('*.py')); [py_compile.compile(str(p), doraise=True) for p in files]"
 
       - name: Run full security & packet-synthesis test suite
         run: pytest -v
