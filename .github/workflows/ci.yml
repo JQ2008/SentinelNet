@@ -1,5 +1,6 @@
 name: SentinelNet CI
 
+
 on:
   push:
     branches: [ main ]
