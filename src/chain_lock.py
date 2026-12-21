@@ -1,9 +1,14 @@
 from contextlib import contextmanager
 from pathlib import Path
-import fcntl
+import errno
 import os
 import threading
 import time
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 
 _CHAIN_THREAD_LOCKS: dict[str, threading.Lock] = {}
 _CHAIN_REGISTRY_LOCK = threading.Lock()
@@ -25,17 +30,38 @@ def chain_exclusive_lock(target_path: Path, timeout_s: float = 5.0):
     with t_lock:
         fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
         try:
+            if os.name == "nt" and os.fstat(fd).st_size == 0:
+                os.write(fd, b"\0")
+
             while True:
                 try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    if os.name == "nt":
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    else:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     break
-                except BlockingIOError:
+                except OSError as exc:
+                    if os.name != "nt" or exc.errno not in (
+                        errno.EACCES,
+                        errno.EDEADLK,
+                        errno.EAGAIN,
+                    ):
+                        if not isinstance(exc, BlockingIOError):
+                            raise
                     if time.monotonic() >= deadline:
-                        raise TimeoutError(f"Timed out waiting for chain lock: {lock_path}")
+                        raise TimeoutError(
+                            f"Timed out waiting for chain lock: {lock_path}"
+                        ) from exc
                     time.sleep(0.01)
+
             try:
                 yield lock_path
             finally:
-                fcntl.flock(fd, fcntl.LOCK_UN)
+                if os.name == "nt":
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
             os.close(fd)
