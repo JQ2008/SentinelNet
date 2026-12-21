@@ -2,6 +2,13 @@
 
 All notable security, reliability, and feature updates to **SentinelNet** are documented in this file.
 
+## [v2.9.6] - 2026-12-21
+### Audit Integrity, Evidence Verification & Cross-Platform Hardening
+- **Administrative Audit Integrity (`src/audit_chain.py`, `src/web.py`):** Added HMAC-SHA256 audit-chain verification, key rotation support, authenticated metadata, and protection against HMAC-to-legacy downgrade.
+- **Evidence Manifest Hardening (`src/detector.py`):** Strengthened manifest-chain verification, PCAP integrity validation, signing-key handling, and symlink/TOCTOU protections.
+- **Cross-Platform Reliability:** Preserved Windows-compatible chain locking, CI compilation, and port-collision test fixes.
+
+
 ## [v2.9.0] - 2026-12-18
 ### Crash Durability, Honeypot Readiness & Unified Health
 - **Crash Durability & Readiness Checks (`src/responder.py`, `src/honeypot.py`, `src/cli.py`):** Added startup preflight validation, honeypot readiness checks, and a unified service health model.
