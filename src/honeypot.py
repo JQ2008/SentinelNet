@@ -48,7 +48,9 @@ HTTP_DENIED_PAGE = (
 
 LOG_FILE = Path("logs/alerts.jsonl")
 MAX_LOG_BYTES = 5 * 1024 * 1024
-CONN_SEMAPHORE = threading.Semaphore(25)
+MAX_GLOBAL_CONNECTIONS = 25
+MAX_CONNECTIONS_PER_SERVICE = 10
+CONN_SEMAPHORE = threading.BoundedSemaphore(MAX_GLOBAL_CONNECTIONS)
 _LOG_LOCK = threading.Lock()
 _LISTENERS_LOCK = threading.Lock()
 _LISTENER_SOCKETS: list[socket.socket] = []
@@ -318,6 +320,8 @@ def _serve_tcp(
         ready_event.set()
     print(f"[*] SentinelNet {label} listening on {host}:{port}...")
 
+    service_semaphore = threading.BoundedSemaphore(MAX_CONNECTIONS_PER_SERVICE)
+
     def _guarded(c, a):
         with _LISTENERS_LOCK:
             _ACTIVE_CLIENT_SOCKETS.add(c)
@@ -326,6 +330,11 @@ def _serve_tcp(
         finally:
             with _LISTENERS_LOCK:
                 _ACTIVE_CLIENT_SOCKETS.discard(c)
+            try:
+                c.close()
+            except OSError:
+                pass
+            service_semaphore.release()
             CONN_SEMAPHORE.release()
 
     try:
@@ -336,10 +345,28 @@ def _serve_tcp(
                 continue
             except OSError:
                 break
-            if not CONN_SEMAPHORE.acquire(blocking=False):
+
+            if not service_semaphore.acquire(blocking=False):
                 conn.close()
                 continue
-            threading.Thread(target=_guarded, args=(conn, addr), daemon=True).start()
+
+            if not CONN_SEMAPHORE.acquire(blocking=False):
+                service_semaphore.release()
+                conn.close()
+                continue
+
+            try:
+                worker = threading.Thread(
+                    target=_guarded,
+                    args=(conn, addr),
+                    daemon=True,
+                )
+                worker.start()
+            except BaseException:
+                service_semaphore.release()
+                CONN_SEMAPHORE.release()
+                conn.close()
+                raise
     finally:
         with _LISTENERS_LOCK:
             if server in _LISTENER_SOCKETS:

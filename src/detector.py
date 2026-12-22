@@ -68,9 +68,16 @@ def clear_cooldown(alert_type: str, ip_str: str) -> None:
         last_alerted.pop((alert_type, ip_str), None)
 
 def seed_trusted_arp(ip_str: str, mac_str: str) -> None:
+    safe_ip = sanitize_untrusted(ip_str, 45)
+    safe_mac = sanitize_untrusted(mac_str, 32).lower()
+
     with _STATE_LOCK:
-        arp_table[sanitize_untrusted(ip_str, 45)] = {
-            "mac": sanitize_untrusted(mac_str, 32).lower(),
+        # Permit updates, but reject new trusted entries at capacity.
+        if safe_ip not in arp_table and len(arp_table) >= MAX_TRACKED_IPS:
+            return
+
+        arp_table[safe_ip] = {
+            "mac": safe_mac,
             "status": "TRUSTED",
         }
 
@@ -101,18 +108,28 @@ def _get_alert_logger() -> logging.Logger:
     return logger
 
 def should_alert(alert_type: str, src_ip: str, now: float | None = None) -> bool:
-    """Thread-safe rate limiter for (alert_type, src_ip) pairs with bounded LRU tracking."""
+    """Rate-limit alerts without evicting active cooldown state."""
     ts = time.monotonic() if now is None else now
     key = (alert_type, src_ip)
     with _STATE_LOCK:
         prev = last_alerted.get(key)
         if prev is not None and (ts - prev) <= COOLDOWN_SECONDS:
             return False
-        if key in last_alerted:
-            last_alerted.move_to_end(key)
+
+        # Expire stale cooldowns before considering a new allocation.
+        expired = [
+            tracked_key
+            for tracked_key, last_seen in last_alerted.items()
+            if (ts - last_seen) > COOLDOWN_SECONDS
+        ]
+        for tracked_key in expired:
+            last_alerted.pop(tracked_key, None)
+
+        # Preserve active cooldowns; suppress new alerts at capacity.
+        if key not in last_alerted and len(last_alerted) >= MAX_TRACKED_IPS:
+            return False
+
         last_alerted[key] = ts
-        while len(last_alerted) > MAX_TRACKED_IPS:
-            last_alerted.popitem(last=False)
     return True
 
 def shannon_entropy(text: str) -> float:
@@ -130,20 +147,29 @@ def _extract_ip_endpoints(pkt) -> tuple[str | None, str | None]:
     return None, None
 
 def _minimize_packet_for_evidence(pkt):
+    """Return a payload-minimized packet, or None if redaction cannot be guaranteed."""
     if not STRIP_PCAP_PAYLOADS or Raw is None:
-        return pkt
+        return None
+
     try:
         clone = pkt.copy()
+
         for transport in (TCP, UDP):
-            if transport is not None and clone.haslayer(transport) and clone[transport].payload:
-                clone[transport].remove_payload()
-                clone[transport].add_payload(Raw(load=b"[REDACTED_L7_PAYLOAD]"))
+            if transport is not None and clone.haslayer(transport):
+                if clone[transport].payload:
+                    clone[transport].remove_payload()
+                    clone[transport].add_payload(
+                        Raw(load=b"[REDACTED_L7_PAYLOAD]")
+                    )
                 return clone
+
         if clone.haslayer(Raw):
             clone[Raw].load = b"[REDACTED_L7_PAYLOAD]"
+
         return clone
     except Exception:
-        return pkt
+        _LOGGER.exception("Unable to sanitize packet for evidence")
+        return None
 
 def _packet_matches_ip(pkt, target_ip: str) -> bool:
     src, dst = _extract_ip_endpoints(pkt)
@@ -427,7 +453,14 @@ def save_pcap_evidence(alert_type: str, src_ip: str) -> str | None:
             return None
         snapshot = list(packet_ring_buffer)[-EVIDENCE_PACKET_WINDOW:]
 
-    relevant_pkts = [_minimize_packet_for_evidence(pkt) for pkt in snapshot if _packet_matches_ip(pkt, src_ip)]
+    relevant_pkts = []
+    for pkt in snapshot:
+        if not _packet_matches_ip(pkt, src_ip):
+            continue
+        minimized = _minimize_packet_for_evidence(pkt)
+        if minimized is not None:
+            relevant_pkts.append(minimized)
+
     if not relevant_pkts:
         return None
 
@@ -564,10 +597,24 @@ def handle_arp(pkt, simulated: bool = False) -> None:
 
         if entry is None:
             if len(arp_table) >= MAX_TRACKED_IPS:
-                evict_key = next((k for k, v in arp_table.items() if v.get("status") != "TRUSTED"), None)
-                if evict_key is None:
-                    return
-                arp_table.pop(evict_key, None)
+                # Reclaim expired observations, but never evict active or trusted entries.
+                expired_keys = []
+                for tracked_ip, tracked_entry in arp_table.items():
+                    if tracked_entry.get("status") == "TRUSTED":
+                        continue
+                    try:
+                        seen_at = float(tracked_entry.get("seen_at", now))
+                    except (TypeError, ValueError):
+                        seen_at = now
+                    if (now - seen_at) > ARP_TTL_SECONDS:
+                        expired_keys.append(tracked_ip)
+
+                for tracked_ip in expired_keys:
+                    arp_table.pop(tracked_ip, None)
+
+            if len(arp_table) >= MAX_TRACKED_IPS:
+                return
+
             arp_table[src_ip] = {"mac": src_mac, "status": "OBSERVED", "seen_at": str(now)}
             return
 
@@ -613,8 +660,9 @@ def handle_dns(pkt, simulated: bool = False) -> None:
 
 def analyze_packet(pkt, simulated: bool = False) -> None:
     buffered = _minimize_packet_for_evidence(pkt)
-    with _STATE_LOCK:
-        packet_ring_buffer.append(buffered)
+    if buffered is not None:
+        with _STATE_LOCK:
+            packet_ring_buffer.append(buffered)
 
     if ARP is not None and pkt.haslayer(ARP):
         handle_arp(pkt, simulated=simulated)
@@ -638,9 +686,25 @@ def analyze_packet(pkt, simulated: bool = False) -> None:
     flow_key = (src_ip, dst_ip or "*")
 
     with _STATE_LOCK:
-        if flow_key not in port_history and len(port_history) >= MAX_TRACKED_IPS:
-            port_history.pop(next(iter(port_history)))
-        history = port_history[flow_key]
+        history = port_history.get(flow_key)
+
+        if history is None:
+            # Remove expired flow histories before allocating new state.
+            expired_flows = [
+                tracked_flow
+                for tracked_flow, events in port_history.items()
+                if not events or (now - events[-1][0]) > WINDOW_SECONDS
+            ]
+            for tracked_flow in expired_flows:
+                port_history.pop(tracked_flow, None)
+
+            # Never evict active scan evidence to admit a new flow.
+            if len(port_history) >= MAX_TRACKED_IPS:
+                return
+
+            history = deque()
+            port_history[flow_key] = history
+
         history.append((now, dst_port))
         while len(history) > MAX_EVENTS_PER_IP:
             history.popleft()

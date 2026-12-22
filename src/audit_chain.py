@@ -5,11 +5,15 @@ import hashlib
 import hmac
 import json
 import os
+import re
 from typing import Any, Mapping
 
 GENESIS_PREV_HASH = "GENESIS"
 SUPPORTED_MODES = ("sha256", "hmac-sha256")
 MIN_HMAC_KEY_BYTES = 32
+MAX_HMAC_KEYRING_CHARS = 16 * 1024
+MAX_HMAC_KEYS = 32
+MAX_HMAC_KEY_ID_LENGTH = 64
 
 
 class AuditChainError(Exception):
@@ -17,23 +21,33 @@ class AuditChainError(Exception):
 
 
 def parse_hmac_keyring(raw: str | None = None) -> dict[str, bytes]:
-    """Parse AUDIT_HMAC_KEYS as comma-separated key_id:base64_secret pairs."""
+    """Parse a bounded AUDIT_HMAC_KEYS keyring."""
     value = os.environ.get("AUDIT_HMAC_KEYS", "") if raw is None else raw
+    if len(value) > MAX_HMAC_KEYRING_CHARS:
+        raise AuditChainError("HMAC keyring exceeds maximum configured size")
+
     keyring: dict[str, bytes] = {}
     if not value.strip():
         return keyring
+
     for part in value.split(","):
         item = part.strip()
         if not item:
             continue
         if ":" not in item:
             raise AuditChainError("Malformed HMAC keyring entry (expected key_id:b64_secret)")
+
         key_id, encoded = item.split(":", 1)
         key_id = key_id.strip()
         if not key_id:
             raise AuditChainError("HMAC keyring entry missing key_id")
+        if len(key_id) > MAX_HMAC_KEY_ID_LENGTH or not re.fullmatch(r"[A-Za-z0-9._-]+", key_id):
+            raise AuditChainError("Invalid HMAC key_id; use 1-64 letters, digits, dots, underscores, or hyphens")
         if key_id in keyring:
             raise AuditChainError(f"Duplicate HMAC key_id={key_id!r}")
+        if len(keyring) >= MAX_HMAC_KEYS:
+            raise AuditChainError(f"HMAC keyring cannot contain more than {MAX_HMAC_KEYS} keys")
+
         try:
             secret = base64.b64decode(encoded.strip(), validate=True)
         except Exception as exc:
@@ -43,6 +57,7 @@ def parse_hmac_keyring(raw: str | None = None) -> dict[str, bytes]:
                 f"HMAC secret for key_id={key_id!r} must be at least {MIN_HMAC_KEY_BYTES} bytes"
             )
         keyring[key_id] = secret
+
     return keyring
 
 

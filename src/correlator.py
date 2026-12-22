@@ -20,24 +20,40 @@ def reset_correlator() -> None:
         _CHAIN_COOLDOWN.clear()
         _LAST_PRUNE = 0.0
 
+def _prune_stale_entries_locked(ts: float) -> int:
+    """Prune expired correlation state. Caller must hold _LOCK."""
+    removed = 0
+    empty_keys = []
+
+    for key, tactics in _HOST_TACTICS.items():
+        stale = [
+            tactic for tactic, meta in tactics.items()
+            if (ts - meta["ts"]) > CORRELATION_WINDOW
+        ]
+        for tactic in stale:
+            del tactics[tactic]
+            removed += 1
+        if not tactics:
+            empty_keys.append(key)
+
+    for key in empty_keys:
+        del _HOST_TACTICS[key]
+
+    expired_cd = [
+        key for key, last in _CHAIN_COOLDOWN.items()
+        if (ts - last) > CORRELATION_COOLDOWN
+    ]
+    for key in expired_cd:
+        del _CHAIN_COOLDOWN[key]
+
+    return removed
+
+
 def prune_stale_entries(now: float | None = None) -> int:
     ts = time.monotonic() if now is None else now
-    removed = 0
     with _LOCK:
-        empty_keys = []
-        for key, tactics in _HOST_TACTICS.items():
-            stale = [t for t, meta in tactics.items() if (ts - meta["ts"]) > CORRELATION_WINDOW]
-            for t in stale:
-                del tactics[t]
-                removed += 1
-            if not tactics:
-                empty_keys.append(key)
-        for key in empty_keys:
-            del _HOST_TACTICS[key]
-        expired_cd = [k for k, last in _CHAIN_COOLDOWN.items() if (ts - last) > CORRELATION_COOLDOWN]
-        for k in expired_cd:
-            del _CHAIN_COOLDOWN[k]
-    return removed
+        removed = _prune_stale_entries_locked(ts)
+        return removed
 
 def record_tactic(
     src_ip: str,
@@ -57,16 +73,22 @@ def record_tactic(
         return None
 
     ts = time.monotonic() if now is None else now
-    if (ts - _LAST_PRUNE) > 60.0:
-        prune_stale_entries(ts)
-        _LAST_PRUNE = ts
-
     corr_key = (clean_ip, clean_dst)
+
     with _LOCK:
+        # Keep the prune schedule and both state tables under one lock.
+        if (ts - _LAST_PRUNE) > 60.0:
+            _prune_stale_entries_locked(ts)
+            _LAST_PRUNE = ts
+
         tactics = _HOST_TACTICS.get(corr_key)
         if tactics is None:
-            while len(_HOST_TACTICS) >= MAX_TRACKED_HOSTS:
-                _HOST_TACTICS.popitem(last=False)
+            # Reclaim expired state before refusing a new host.
+            if len(_HOST_TACTICS) >= MAX_TRACKED_HOSTS:
+                _prune_stale_entries_locked(ts)
+            # Never evict active correlation evidence.
+            if len(_HOST_TACTICS) >= MAX_TRACKED_HOSTS:
+                return None
             tactics = {}
             _HOST_TACTICS[corr_key] = tactics
         else:
@@ -85,8 +107,11 @@ def record_tactic(
         if last_chain is not None and (ts - last_chain) <= CORRELATION_COOLDOWN:
             return None
 
-        while len(_CHAIN_COOLDOWN) >= MAX_TRACKED_HOSTS:
-            _CHAIN_COOLDOWN.popitem(last=False)
+        if len(_CHAIN_COOLDOWN) >= MAX_TRACKED_HOSTS:
+            _prune_stale_entries_locked(ts)
+        # Do not emit a chain unless its cooldown can be recorded.
+        if len(_CHAIN_COOLDOWN) >= MAX_TRACKED_HOSTS:
+            return None
         _CHAIN_COOLDOWN[corr_key] = ts
 
         ordered = sorted(tactics.items(), key=lambda item: item[1]["ts"])
