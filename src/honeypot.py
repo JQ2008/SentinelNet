@@ -301,6 +301,7 @@ def _serve_tcp(
     server = socket.socket(family, socket.SOCK_STREAM)
     server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     server.settimeout(1.0)
+    LISTENER_STATUS[label] = {"state": "STARTING", "host": host, "port": port, "detail": ""}
     try:
         server.bind((host, port))
         server.listen(15)
@@ -368,6 +369,13 @@ def start_all_honeypots(
     ]
     threads = []
     ready_events = []
+    for p, fn, lbl in specs:
+        LISTENER_STATUS[lbl] = {
+            "state": "STARTING",
+            "host": host,
+            "port": p,
+            "detail": "",
+        }
     for p, fn, lbl in specs:
         ev = threading.Event()
         ready_events.append((lbl, ev))
