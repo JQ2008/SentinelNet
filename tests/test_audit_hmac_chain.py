@@ -152,3 +152,35 @@ def test_duplicate_key_ids_rejected() -> None:
 def test_short_hmac_keys_rejected() -> None:
     with pytest.raises(AuditChainError, match="at least 32 bytes"):
         parse_hmac_keyring(f"k1:{_b64(b'short')}")
+
+
+def test_hmac_keyring_rejects_oversized_configuration() -> None:
+    from src.audit_chain import MAX_HMAC_KEYRING_CHARS
+
+    with pytest.raises(AuditChainError, match="maximum configured size"):
+        parse_hmac_keyring("x" * (MAX_HMAC_KEYRING_CHARS + 1))
+
+
+def test_hmac_keyring_rejects_too_many_keys() -> None:
+    from src.audit_chain import MAX_HMAC_KEYS
+
+    encoded_secret = _b64(b"k" * 32)
+    raw = ",".join(
+        f"k{i}:{encoded_secret}" for i in range(MAX_HMAC_KEYS + 1)
+    )
+
+    with pytest.raises(AuditChainError, match="cannot contain more than"):
+        parse_hmac_keyring(raw)
+
+
+@pytest.mark.parametrize("key_id", ["bad key", "bad/key", "bad@id"])
+def test_hmac_keyring_rejects_invalid_key_id_characters(key_id: str) -> None:
+    with pytest.raises(AuditChainError, match="Invalid HMAC key_id"):
+        parse_hmac_keyring(f"{key_id}:{_b64(b'k' * 32)}")
+
+
+def test_hmac_keyring_rejects_overlong_key_id() -> None:
+    key_id = "k" * 65
+
+    with pytest.raises(AuditChainError, match="Invalid HMAC key_id"):
+        parse_hmac_keyring(f"{key_id}:{_b64(b'k' * 32)}")

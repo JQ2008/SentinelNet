@@ -1,5 +1,6 @@
 import argparse
 import json
+import logging
 import os
 import platform
 import re
@@ -17,43 +18,63 @@ from rich.table import Table
 from src import detector, honeypot, responder
 
 console = Console()
+_LOGGER = logging.getLogger(__name__)
 LOG_FILE = Path("logs/alerts.jsonl")
 TOKEN_FILE = Path("logs/.session_token")
 _CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 MAX_TRACKED_RESPONSES = 2000
 MAX_EVENTS_PER_SOURCE = 32
+MAX_RECENT_ALERT_BYTES = 256 * 1024
 CORROBORATION_WINDOW = 600.0
 REQUIRED_SCAN_CORROBORATIONS = 2
 REQUIRED_HONEYPOT_CORROBORATIONS = 2
 
 _RESPONSE_STATUS: OrderedDict[str, str] = OrderedDict()
 _DETECTION_HISTORY: OrderedDict[str, deque[float]] = OrderedDict()
+_RESPONSE_STATE_LOCK = threading.RLock()
 
 def reset_response_state() -> None:
-    _RESPONSE_STATUS.clear()
-    _DETECTION_HISTORY.clear()
+    with _RESPONSE_STATE_LOCK:
+        _RESPONSE_STATUS.clear()
+        _DETECTION_HISTORY.clear()
 
 def _set_response_status(ip_str: str, status: str) -> None:
-    if ip_str in _RESPONSE_STATUS:
-        _RESPONSE_STATUS.move_to_end(ip_str)
-    _RESPONSE_STATUS[ip_str] = status
-    while len(_RESPONSE_STATUS) > MAX_TRACKED_RESPONSES:
-        _RESPONSE_STATUS.popitem(last=False)
+    with _RESPONSE_STATE_LOCK:
+        if ip_str in _RESPONSE_STATUS:
+            _RESPONSE_STATUS.move_to_end(ip_str)
+        _RESPONSE_STATUS[ip_str] = status
+        while len(_RESPONSE_STATUS) > MAX_TRACKED_RESPONSES:
+            _RESPONSE_STATUS.popitem(last=False)
+
+def _get_response_status(ip_str: str) -> str | None:
+    with _RESPONSE_STATE_LOCK:
+        return _RESPONSE_STATUS.get(ip_str)
 
 def _record_corroboration(key: str, ts: float) -> int:
-    dq = _DETECTION_HISTORY.get(key)
-    if dq is None:
-        while len(_DETECTION_HISTORY) >= MAX_TRACKED_RESPONSES:
-            _DETECTION_HISTORY.popitem(last=False)
-        dq = deque(maxlen=MAX_EVENTS_PER_SOURCE)
-        _DETECTION_HISTORY[key] = dq
-    else:
-        _DETECTION_HISTORY.move_to_end(key)
-    dq.append(ts)
-    while dq and (ts - dq[0]) > CORROBORATION_WINDOW:
-        dq.popleft()
-    return len(dq)
+    with _RESPONSE_STATE_LOCK:
+        # Expire stale evidence globally before considering a new source.
+        expired = [
+            source for source, events in _DETECTION_HISTORY.items()
+            if not events or (ts - events[-1]) > CORROBORATION_WINDOW
+        ]
+        for source in expired:
+            _DETECTION_HISTORY.pop(source, None)
+
+        dq = _DETECTION_HISTORY.get(key)
+        if dq is None:
+            # Never evict valid evidence to admit another source.
+            if len(_DETECTION_HISTORY) >= MAX_TRACKED_RESPONSES:
+                return 0
+            dq = deque(maxlen=MAX_EVENTS_PER_SOURCE)
+            _DETECTION_HISTORY[key] = dq
+        else:
+            _DETECTION_HISTORY.move_to_end(key)
+
+        dq.append(ts)
+        while dq and (ts - dq[0]) > CORROBORATION_WINDOW:
+            dq.popleft()
+        return len(dq)
 
 def sanitize_display(value: object, max_len: int = 80) -> str:
     cleaned = _CTRL_CHARS_RE.sub("", str(value or ""))
@@ -62,9 +83,26 @@ def sanitize_display(value: object, max_len: int = 80) -> str:
     return rich_escape(cleaned)
 
 def load_recent_alerts(limit: int = 12) -> list[dict]:
-    if not LOG_FILE.exists():
+    if limit <= 0 or not LOG_FILE.exists():
         return []
-    lines = LOG_FILE.read_text(encoding="utf-8").splitlines()
+
+    try:
+        with LOG_FILE.open("rb") as stream:
+            stream.seek(0, os.SEEK_END)
+            size = stream.tell()
+            start = max(0, size - MAX_RECENT_ALERT_BYTES)
+            stream.seek(start)
+            data = stream.read(MAX_RECENT_ALERT_BYTES)
+
+            # Discard an incomplete first line without reading beyond the limit.
+            if start:
+                newline = data.find(b"\n")
+                data = data[newline + 1:] if newline >= 0 else b""
+    except OSError:
+        _LOGGER.exception("Unable to read recent alert log entries")
+        return []
+
+    lines = data.decode("utf-8", errors="replace").splitlines()
     alerts = []
     for line in lines[-limit:]:
         try:
@@ -153,17 +191,36 @@ def process_new_alerts(
     ttl_seconds: int = responder.DEFAULT_BLOCK_TTL,
     allow_private: bool = False,
 ) -> None:
-    """Rotation-aware alert tailer that tracks inode & truncation changes across RotatingFileHandler rollovers."""
-    LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
-    LOG_FILE.touch(exist_ok=True)
-
-    f = LOG_FILE.open("r", encoding="utf-8")
-    f.seek(0, 2)
-    current_inode = os.fstat(f.fileno()).st_ino
+    """Rotation-aware alert tailer with retries for temporary filesystem errors."""
+    f = None
+    current_inode = None
 
     try:
         while not stop_event.is_set():
-            line = f.readline()
+            if f is None:
+                try:
+                    LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+                    LOG_FILE.touch(exist_ok=True)
+                    f = LOG_FILE.open("r", encoding="utf-8", errors="replace")
+                    f.seek(0, 2)
+                    current_inode = os.fstat(f.fileno()).st_ino
+                except OSError:
+                    _LOGGER.exception("Unable to open alert log; retrying")
+                    if f is not None:
+                        f.close()
+                        f = None
+                    stop_event.wait(1.0)
+                    continue
+
+            try:
+                line = f.readline()
+            except (OSError, ValueError):
+                _LOGGER.exception("Unable to read alert log; reopening")
+                f.close()
+                f = None
+                stop_event.wait(0.25)
+                continue
+
             if line:
                 try:
                     alert = json.loads(line)
@@ -175,27 +232,37 @@ def process_new_alerts(
                             allow_private=allow_private,
                         )
                 except json.JSONDecodeError:
-                    pass
+                    _LOGGER.warning("Ignoring malformed alert log entry")
+                except Exception:
+                    _LOGGER.exception("Unexpected error while processing an alert")
                 continue
 
             try:
                 st = LOG_FILE.stat()
                 if st.st_ino != current_inode or st.st_size < f.tell():
                     f.close()
-                    f = LOG_FILE.open("r", encoding="utf-8")
-                    current_inode = os.fstat(f.fileno()).st_ino
+                    f = None
                     continue
             except OSError:
-                pass
+                _LOGGER.exception("Unable to inspect alert log; retrying")
+                f.close()
+                f = None
+                stop_event.wait(0.25)
+                continue
+
             stop_event.wait(0.25)
     finally:
-        f.close()
+        if f is not None:
+            f.close()
 
 def ttl_reaper_loop(stop_event: threading.Event) -> None:
     while not stop_event.is_set():
-        unblocked = responder.reap_expired_blocks()
-        for ip in unblocked:
-            _set_response_status(ip, "EXPIRED_UNBLOCKED")
+        try:
+            unblocked = responder.reap_expired_blocks()
+            for ip in unblocked:
+                _set_response_status(ip, "EXPIRED_UNBLOCKED")
+        except Exception:
+            _LOGGER.exception("Unexpected error in firewall TTL reaper")
         stop_event.wait(2.0)
 
 def build_dashboard(
@@ -256,13 +323,14 @@ def build_dashboard(
         if alert.get("pcap_evidence"):
             details += " [cyan](PCAP saved)[/cyan]"
 
+        response_status = _get_response_status(raw_ip)
         if alert.get("simulated"):
             status = "SIMULATED_ONLY"
         elif raw_ip in active_ttl:
             rem = active_ttl[raw_ip]
             status = f"BLOCKED ({max(1, rem // 60)}m)" if rem is not None else "BLOCKED (PERM)"
-        elif raw_ip in _RESPONSE_STATUS:
-            status = _RESPONSE_STATUS[raw_ip]
+        elif response_status is not None:
+            status = response_status
         elif raw_ip in shared_allowlist:
             status = "ALLOWLISTED"
         else:
@@ -366,6 +434,37 @@ def main() -> None:
             sys.exit(2)
 
     reconciled = responder.reconcile_persisted_blocks(dry_run=dry_run)
+    persistence_errors = reconciled.get("persistence_errors", [])
+    if persistence_errors:
+        for error in persistence_errors:
+            if dry_run:
+                console.print(f"[bold yellow][!] WARNING: {error}[/bold yellow]")
+            else:
+                console.print(f"[bold red][!] FIREWALL STATE ERROR: {error}[/bold red]")
+        if not dry_run:
+            console.print(
+                "[bold red][!] Refusing active-blocking startup because firewall state "
+                "could not be persisted.[/bold red]"
+            )
+            sys.exit(2)
+
+    capacity_errors = reconciled.get("capacity_errors", [])
+    if capacity_errors:
+        for error in capacity_errors:
+            if dry_run:
+                console.print(f"[bold yellow][!] WARNING: {error}[/bold yellow]")
+            else:
+                console.print(f"[bold red][!] FIREWALL CAPACITY ERROR: {error}[/bold red]")
+        if not dry_run:
+            console.print(
+                "[bold red][!] Refusing active-blocking startup because firewall "
+                "reconciliation exceeds the configured capacity.[/bold red]"
+            )
+            sys.exit(2)
+
+    for error in reconciled.get("discovery_errors", []):
+        console.print(f"[bold yellow][!] WARNING: Firewall rule discovery was incomplete: {error}[/bold yellow]")
+
     if reconciled["restored"] or reconciled["expired"] or reconciled["retained"]:
         console.print(
             f"[bold cyan][*] Reconciled firewall state: {len(reconciled['restored'])} active, "

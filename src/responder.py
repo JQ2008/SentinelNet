@@ -1,5 +1,6 @@
 import ipaddress
 import json
+import logging
 import os
 import platform
 import re
@@ -14,11 +15,14 @@ from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 
+_LOGGER = logging.getLogger(__name__)
+
 DEFAULT_ALLOWLIST = {"127.0.0.1", "::1", "0.0.0.0", "::"}
 CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
 ALLOWLIST_FILE = Path("logs/allowlist.json")
 STATE_FILE = Path("logs/firewall_state.json")
 MAX_ACTIVE_BLOCKS = 250
+MAX_FIREWALL_STATE_BYTES = 1024 * 1024
 MAX_BLOCKS_PER_MINUTE = 30
 DEFAULT_BLOCK_TTL = 900
 SUBPROCESS_TIMEOUT = 10.0
@@ -73,7 +77,8 @@ def _is_ufw_active() -> bool:
     try:
         res = subprocess.run(["ufw", "status"], capture_output=True, text=True, timeout=3.0)
         return "status: active" in (res.stdout or "").lower()
-    except Exception:
+    except (OSError, subprocess.SubprocessError):
+        _LOGGER.debug("Unable to determine whether UFW is active", exc_info=True)
         return False
 
 def resolve_firewall_backend(system_name: str | None = None) -> tuple[str | None, str]:
@@ -96,13 +101,14 @@ def get_default_gateway_ips() -> set[str]:
     os_name = platform.system().lower()
     if os_name == "windows":
         try:
-            out = subprocess.run(["ipconfig"], capture_output=True, text=True, timeout=3.0).stdout or ""
+            result = subprocess.run(["ipconfig"], capture_output=True, text=True, timeout=3.0)
+            out = getattr(result, "stdout", "") or ""
             for match in re.findall(r"Default Gateway[.\s]*:\s*([0-9a-fA-F:.]+)", out):
                 norm = _normalize_ip(match)
                 if norm and norm not in ("0.0.0.0", "::"):
                     gateways.add(norm)
-        except Exception:
-            pass
+        except (OSError, subprocess.SubprocessError):
+            _LOGGER.debug("Windows gateway discovery failed", exc_info=True)
         return gateways
 
     route_file = Path("/proc/net/route")
@@ -113,17 +119,18 @@ def get_default_gateway_ips() -> set[str]:
                 if len(parts) >= 3 and parts[1] == "00000000":
                     gw_int = int(parts[2], 16)
                     gateways.add(socket.inet_ntoa(gw_int.to_bytes(4, "little")))
-        except Exception:
-            pass
+        except (OSError, ValueError, IndexError, OverflowError):
+            _LOGGER.debug("Linux IPv4 route discovery failed", exc_info=True)
     if shutil.which("ip"):
         try:
-            out6 = subprocess.run(["ip", "-6", "route", "show", "default"], capture_output=True, text=True, timeout=3.0).stdout or ""
+            result = subprocess.run(["ip", "-6", "route", "show", "default"], capture_output=True, text=True, timeout=3.0)
+            out6 = getattr(result, "stdout", "") or ""
             for match in re.findall(r"default via ([0-9a-fA-F:]+)", out6):
                 norm = _normalize_ip(match)
                 if norm:
                     gateways.add(norm)
-        except Exception:
-            pass
+        except (OSError, subprocess.SubprocessError):
+            _LOGGER.debug("Linux IPv6 route discovery failed", exc_info=True)
     return gateways
 
 def _normalize_ip(ip_str: str) -> str | None:
@@ -292,7 +299,14 @@ def _iptables_bin_for_ip(ip_str: str) -> str:
         raise RuntimeError(f"Required firewall binary {bin_name!r} is not installed")
     return bin_name
 
+def _validate_rule_id(rule_id: str) -> str:
+    if not isinstance(rule_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,16}", rule_id):
+        raise ValueError("Invalid firewall rule ID")
+    return rule_id
+
+
 def build_firewall_command(ip_str: str, rule_id: str = "manual", system_name: str | None = None, backend_override: str | None = None) -> list[str]:
+    rule_id = _validate_rule_id(rule_id)
     clean_ip = _normalize_ip(ip_str)
     if not clean_ip:
         raise ValueError(f"Invalid IP address: {ip_str!r}")
@@ -307,6 +321,7 @@ def build_firewall_command(ip_str: str, rule_id: str = "manual", system_name: st
     raise RuntimeError("No active supported firewall backend (netsh, ufw, or iptables) is available")
 
 def build_unblock_command(ip_str: str, rule_id: str = "manual", system_name: str | None = None, backend_override: str | None = None) -> list[str]:
+    rule_id = _validate_rule_id(rule_id)
     clean_ip = _normalize_ip(ip_str)
     if not clean_ip:
         raise ValueError(f"Invalid IP address: {ip_str!r}")
@@ -397,8 +412,9 @@ def block_ip(
 
         try:
             subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT)
-        except Exception as exc:
+        except (OSError, subprocess.SubprocessError) as exc:
             _rollback_reservation(clean_ip, reserved_ts)
+            _LOGGER.warning("Firewall block command failed", exc_info=True)
             return BlockResult(ip=clean_ip, action="ERROR", reason=str(exc))
 
         applied_at = time.monotonic()
@@ -413,7 +429,8 @@ def block_ip(
                 undo_cmd = build_unblock_command(clean_ip, rule_id=rule_id, backend_override=backend_key)
                 undo_res = subprocess.run(undo_cmd, check=False, capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT)
                 rollback_ok = (undo_res is None) or (getattr(undo_res, "returncode", 0) == 0)
-            except Exception:
+            except (OSError, subprocess.SubprocessError, RuntimeError):
+                _LOGGER.warning("Firewall rollback failed after state persistence error", exc_info=True)
                 rollback_ok = False
 
             if rollback_ok:
@@ -436,7 +453,11 @@ def block_ip(
 
         return BlockResult(ip=clean_ip, action="BLOCKED", reason=f"Applied owned rule {RULE_OWNER_PREFIX}:{rule_id} via {cmd[0]}", expires_in=effective_ttl, rule_id=rule_id)
 
-def unblock_ip(ip_str: str, dry_run: bool = False) -> BlockResult:
+def unblock_ip(
+    ip_str: str,
+    dry_run: bool = False,
+    state_path: Path | None = None,
+) -> BlockResult:
     clean_ip = _normalize_ip(ip_str)
     if not clean_ip:
         return BlockResult(ip=str(ip_str), action="SKIPPED", reason="Invalid IP address format")
@@ -464,8 +485,12 @@ def unblock_ip(ip_str: str, dry_run: bool = False) -> BlockResult:
             with _BLOCKED_LOCK:
                 _ACTIVE_RULES.pop(clean_ip, None)
                 try:
-                    _save_state_unlocked()
+                    _save_state_unlocked(state_path)
                 except Exception as save_exc:
+                    _LOGGER.error(
+                        "Firewall rule was removed, but state persistence failed; reconciliation is pending",
+                        exc_info=True,
+                    )
                     reconcile_entry = dict(prev_meta) if isinstance(prev_meta, dict) else {"rule_id": rule_id}
                     reconcile_entry["reconcile_pending"] = True
                     reconcile_entry["reconcile_reason"] = f"unblock_state_save_failed: {save_exc}"
@@ -478,65 +503,123 @@ def unblock_ip(ip_str: str, dry_run: bool = False) -> BlockResult:
                         rule_id=rule_id,
                     )
             return BlockResult(ip=clean_ip, action="UNBLOCKED", reason=f"Removed owned rule {RULE_OWNER_PREFIX}:{rule_id}", rule_id=rule_id)
-        except Exception as exc:
+        except (OSError, subprocess.SubprocessError) as exc:
+            _LOGGER.warning("Firewall unblock command failed", exc_info=True)
             return BlockResult(ip=clean_ip, action="ERROR", reason=str(exc))
 
-def _discover_owned_os_rules() -> dict[str, tuple[str, str]]:
-    """Scans all supported OS firewall backends for SentinelNet-owned rules -> {ip: (rule_id, backend)}."""
+def _discover_owned_os_rules() -> tuple[dict[str, tuple[str, str]], list[str]]:
+    """Return recovered SentinelNet rules and errors from incomplete backend scans."""
     recovered: dict[str, tuple[str, str]] = {}
+    errors: list[str] = []
+
+    def scan_failed(label: str, result) -> bool:
+        returncode = getattr(result, "returncode", 0)
+        if returncode != 0:
+            errors.append(f"{label} discovery exited with status {returncode}")
+            _LOGGER.warning("%s firewall discovery returned status %s", label, returncode)
+            return True
+        return False
+
     if platform.system().lower() == "windows":
         try:
-            out = subprocess.run(
+            result = subprocess.run(
                 ["netsh", "advfirewall", "firewall", "show", "rule", "name=all"],
                 capture_output=True, text=True, timeout=5.0,
-            ).stdout or ""
-            for m in re.finditer(r"Rule Name:\s*SentinelNet_Block_([0-9a-fA-F:.]+)_([0-9a-fA-F]+)", out):
-                if (ip := _normalize_ip(m.group(1))):
-                    recovered[ip] = (m.group(2), "netsh")
-        except Exception:
-            pass
-        return recovered
+            )
+            if not scan_failed("netsh", result):
+                out = getattr(result, "stdout", "") or ""
+                for match in re.finditer(
+                    r"Rule Name:\s*SentinelNet_Block_([0-9a-fA-F:.]+)_([0-9a-fA-F]+)",
+                    out,
+                ):
+                    if (ip := _normalize_ip(match.group(1))):
+                        recovered[ip] = (match.group(2), "netsh")
+        except (OSError, subprocess.SubprocessError) as exc:
+            errors.append(f"netsh discovery failed: {type(exc).__name__}")
+            _LOGGER.warning("Windows firewall rule discovery failed", exc_info=True)
+        return recovered, errors
 
     if shutil.which("ufw"):
         try:
-            out = subprocess.run(["ufw", "status"], capture_output=True, text=True, timeout=4.0).stdout or ""
-            for m in re.finditer(r"DENY\s+([0-9a-fA-F:.]+).*?#\s*SentinelNet:([0-9a-fA-F]+)", out):
-                if (ip := _normalize_ip(m.group(1))):
-                    recovered[ip] = (m.group(2), "ufw")
-        except Exception:
-            pass
+            result = subprocess.run(
+                ["ufw", "status"], capture_output=True, text=True, timeout=4.0
+            )
+            if not scan_failed("UFW", result):
+                out = getattr(result, "stdout", "") or ""
+                for match in re.finditer(
+                    r"\bDENY(?:\s+IN)?\s+([0-9a-fA-F:.]+)\b.*?#\s*SentinelNet:([0-9a-fA-F]+)\b",
+                    out,
+                ):
+                    if (ip := _normalize_ip(match.group(1))):
+                        recovered[ip] = (match.group(2), "ufw")
+        except (OSError, subprocess.SubprocessError) as exc:
+            errors.append(f"UFW discovery failed: {type(exc).__name__}")
+            _LOGGER.warning("UFW rule discovery failed", exc_info=True)
 
     for bin_name in ("iptables", "ip6tables"):
         if not shutil.which(bin_name):
             continue
         try:
-            out = subprocess.run([bin_name, "-S", "INPUT"], capture_output=True, text=True, timeout=4.0).stdout or ""
+            result = subprocess.run(
+                [bin_name, "-S", "INPUT"],
+                capture_output=True, text=True, timeout=4.0,
+            )
+            if scan_failed(bin_name, result):
+                continue
+            out = getattr(result, "stdout", "") or ""
             for line in out.splitlines():
-                ip_m = re.search(r"-s\s+([0-9a-fA-F:.]+)", line)
-                id_m = re.search(r'--comment\s+"?SentinelNet:([0-9a-fA-F]+)"?', line)
-                if ip_m and id_m and (ip := _normalize_ip(ip_m.group(1))):
-                    recovered.setdefault(ip, (id_m.group(1), "iptables"))
-        except Exception:
-            pass
-    return recovered
+                ip_match = re.search(r"-s\s+([0-9a-fA-F:.]+)", line)
+                id_match = re.search(
+                    r'--comment\s+"?SentinelNet:([0-9a-fA-F]+)"?', line
+                )
+                if ip_match and id_match and (ip := _normalize_ip(ip_match.group(1))):
+                    recovered.setdefault(ip, (id_match.group(1), "iptables"))
+        except (OSError, subprocess.SubprocessError) as exc:
+            errors.append(f"{bin_name} discovery failed: {type(exc).__name__}")
+            _LOGGER.warning("%s rule discovery failed", bin_name, exc_info=True)
+
+    return recovered, errors
 
 def reconcile_persisted_blocks(path: Path | None = None, dry_run: bool = False) -> dict[str, list[str]]:
+    target = path or STATE_FILE
+
     # F-04: drain pending unblock reconciliations before re-applying persisted blocks
     with _BLOCKED_LOCK:
-        pending_ips = [ip for ip, meta in _ACTIVE_RULES.items() if isinstance(meta, dict) and meta.get('reconcile_pending')]
+        pending_records = {
+            ip: dict(meta)
+            for ip, meta in _ACTIVE_RULES.items()
+            if isinstance(meta, dict) and meta.get("reconcile_pending")
+        }
+        pending_ips = list(pending_records)
         for ip in pending_ips:
             _ACTIVE_RULES.pop(ip, None)
         if pending_ips:
             try:
-                _save_state_unlocked()
+                _save_state_unlocked(target)
             except Exception:
-                for ip in pending_ips:
-                    _ACTIVE_RULES[ip] = {'reconcile_pending': True, 'reconcile_reason': 'reconcile_save_failed'}
-    target = path or STATE_FILE
+                _LOGGER.error(
+                    "Failed to persist pending firewall reconciliation records",
+                    exc_info=True,
+                )
+                _ACTIVE_RULES.update(pending_records)
+                return {
+                    "restored": [],
+                    "expired": [],
+                    "retained": sorted(pending_ips),
+                    "corrupted_backups": [],
+                    "persistence_errors": ["Unable to persist pending firewall reconciliation state"],
+                    "discovery_errors": [],
+                    "capacity_errors": [],
+                }
+
     restored: list[str] = []
     expired_removed: list[str] = []
     expired_retained: list[str] = []
     backups: list[str] = []
+    persistence_errors: list[str] = []
+    discovery_errors: list[str] = []
+    capacity_errors: list[str] = []
+    capacity_retained: list[str] = []
     corrupted = False
     missing_state = not target.exists()
 
@@ -544,7 +627,11 @@ def reconcile_persisted_blocks(path: Path | None = None, dry_run: bool = False) 
         blocks = {}
     else:
         try:
-            payload = json.loads(target.read_text(encoding="utf-8"))
+            with target.open("rb") as state_file:
+                state_bytes = state_file.read(MAX_FIREWALL_STATE_BYTES + 1)
+            if len(state_bytes) > MAX_FIREWALL_STATE_BYTES:
+                raise ValueError("Firewall state file exceeds size limit")
+            payload = json.loads(state_bytes.decode("utf-8"))
             if not isinstance(payload, dict) or not isinstance(payload.get("blocks"), dict):
                 raise ValueError("Invalid firewall state schema")
             blocks = payload["blocks"]
@@ -557,20 +644,35 @@ def reconcile_persisted_blocks(path: Path | None = None, dry_run: bool = False) 
     to_unblock: list[str] = []
 
     with _BLOCKED_LOCK:
+        active_snapshot = {
+            ip: dict(meta) for ip, meta in _ACTIVE_RULES.items()
+        }
+        candidate_ips: set[str] = set()
+
         for raw_ip, entry in blocks.items():
             clean_ip = _normalize_ip(str(raw_ip))
             if not clean_ip or not isinstance(entry, dict):
                 corrupted = True
                 continue
             raw_exp = entry.get("expires_at")
-            rule_id = str(entry.get("rule_id") or secrets.token_hex(4))[:16]
-            rec_be = entry.get("backend") if entry.get("backend") in ("netsh", "ufw", "iptables") else None
+            raw_rule_id = entry.get("rule_id")
+            rule_id = secrets.token_hex(4) if raw_rule_id in (None, "") else raw_rule_id
+            if not isinstance(rule_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,16}", rule_id):
+                corrupted = True
+                continue
+
+            raw_backend = entry.get("backend")
+            if raw_backend is not None and raw_backend not in ("netsh", "ufw", "iptables"):
+                corrupted = True
+                continue
+            rec_be = raw_backend
             try:
                 exp_wall = float(raw_exp) if raw_exp is not None else None
             except (ValueError, TypeError):
                 corrupted = True
                 continue
 
+            candidate_ips.add(clean_ip)
             if exp_wall is not None and exp_wall <= now_wall:
                 _ACTIVE_RULES[clean_ip] = {"expires_mono": now_mono, "rule_id": rule_id, "backend": rec_be}
                 to_unblock.append(clean_ip)
@@ -585,20 +687,49 @@ def reconcile_persisted_blocks(path: Path | None = None, dry_run: bool = False) 
                 os.replace(target, backup_path)
                 backups.append(str(backup_path))
             except OSError:
-                pass
+                _LOGGER.warning("Unable to back up corrupted firewall state", exc_info=True)
 
-        if corrupted or missing_state:
-            for os_ip, info in _discover_owned_os_rules().items():
-                os_rule_id, os_backend = info if isinstance(info, tuple) else (info, resolve_firewall_backend()[0])
-                if os_ip not in _ACTIVE_RULES:
-                    _ACTIVE_RULES[os_ip] = {"expires_mono": None, "rule_id": os_rule_id, "backend": os_backend}
-                    restored.append(os_ip)
+        # Discover owned OS rules on every startup, including when persisted
+        # state is valid. Never remove records based on an incomplete scan.
+        discovery_result = _discover_owned_os_rules()
+        if (
+            isinstance(discovery_result, tuple)
+            and len(discovery_result) == 2
+            and isinstance(discovery_result[0], dict)
+        ):
+            discovered_rules, discovery_errors = discovery_result
+        else:
+            discovered_rules = discovery_result
+        for os_ip, info in discovered_rules.items():
+            os_rule_id, os_backend = info if isinstance(info, tuple) else (info, resolve_firewall_backend()[0])
+            candidate_ips.add(os_ip)
+            if os_ip not in _ACTIVE_RULES:
+                _ACTIVE_RULES[os_ip] = {
+                    "expires_mono": None,
+                    "rule_id": os_rule_id,
+                    "backend": os_backend,
+                }
+                restored.append(os_ip)
 
-        if _ACTIVE_RULES:
-            _save_state_unlocked(target)
+        if len(_ACTIVE_RULES) > MAX_ACTIVE_BLOCKS:
+            capacity_errors.append(
+                f"Firewall reconciliation requires {len(_ACTIVE_RULES)} active rules, "
+                f"exceeding the configured capacity of {MAX_ACTIVE_BLOCKS}"
+            )
+            capacity_retained = sorted(candidate_ips - set(active_snapshot))
+            _ACTIVE_RULES.clear()
+            _ACTIVE_RULES.update(active_snapshot)
+            restored.clear()
+            to_unblock.clear()
+        elif _ACTIVE_RULES:
+            try:
+                _save_state_unlocked(target)
+            except Exception:
+                _LOGGER.exception("Failed to persist reconciled firewall state")
+                persistence_errors.append("Unable to persist reconciled firewall state")
 
     for ip in to_unblock:
-        res = unblock_ip(ip, dry_run=dry_run)
+        res = unblock_ip(ip, dry_run=dry_run, state_path=target)
         if res.action == "UNBLOCKED":
             expired_removed.append(ip)
         else:
@@ -607,8 +738,11 @@ def reconcile_persisted_blocks(path: Path | None = None, dry_run: bool = False) 
     return {
         "restored": sorted(restored),
         "expired": sorted(expired_removed),
-        "retained": sorted(expired_retained),
+        "retained": sorted(set(expired_retained) | set(capacity_retained)),
         "corrupted_backups": backups,
+        "persistence_errors": persistence_errors,
+        "discovery_errors": discovery_errors,
+        "capacity_errors": capacity_errors,
     }
 
 def get_active_blocks(now: float | None = None) -> list[dict]:

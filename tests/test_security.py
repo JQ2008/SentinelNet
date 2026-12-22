@@ -254,6 +254,102 @@ def test_concurrent_firewall_cap_and_confidence_gating(tmp_path, monkeypatch):
     assert cli.evaluate_alert_response({"type": "HONEYPOT_HIT", "source_ip": "198.51.100.60", "payload": "<empty>"}, dry_run=True) == "CONFIDENCE_HOLD"
     assert cli.evaluate_alert_response({"type": "DNS_TUNNEL", "source_ip": "198.51.100.61"}, dry_run=True) == "CONFIDENCE_HOLD"
 
+def test_cli_corroboration_preserves_active_evidence_at_capacity(monkeypatch):
+    monkeypatch.setattr(cli, "MAX_TRACKED_RESPONSES", 1)
+    cli.reset_response_state()
+
+    assert cli._record_corroboration("HP:source-a", 100.0) == 1
+    assert cli._record_corroboration("HP:source-b", 101.0) == 0
+    assert "HP:source-a" in cli._DETECTION_HISTORY
+    assert "HP:source-b" not in cli._DETECTION_HISTORY
+
+    # The existing source retains its corroboration history.
+    assert cli._record_corroboration("HP:source-a", 102.0) == 2
+
+
+def test_cli_corroboration_expires_stale_sources_before_admitting_new_source(monkeypatch):
+    monkeypatch.setattr(cli, "MAX_TRACKED_RESPONSES", 1)
+    cli.reset_response_state()
+
+    assert cli._record_corroboration("HP:old-source", 100.0) == 1
+    assert cli._record_corroboration("HP:new-source", 701.0) == 1
+    assert "HP:old-source" not in cli._DETECTION_HISTORY
+    assert "HP:new-source" in cli._DETECTION_HISTORY
+
+
+def test_rate_bucket_preserves_active_clients_at_capacity(monkeypatch):
+    monkeypatch.setattr(web, "MAX_RATE_CLIENTS", 2)
+    store = web.OrderedDict([
+        ("client-a", web.deque([100.0])),
+        ("client-b", web.deque([101.0])),
+    ])
+
+    bucket = web._track_rate_bucket(store, "client-c", 102.0)
+
+    assert bucket is None
+    assert list(store) == ["client-a", "client-b"]
+    assert list(store["client-a"]) == [100.0]
+    assert list(store["client-b"]) == [101.0]
+
+
+def test_rate_bucket_expires_inactive_clients_before_admitting_new_client(monkeypatch):
+    monkeypatch.setattr(web, "MAX_RATE_CLIENTS", 2)
+    store = web.OrderedDict([
+        ("expired-client", web.deque([0.0])),
+        ("active-client", web.deque([101.0])),
+    ])
+
+    bucket = web._track_rate_bucket(store, "new-client", 102.0)
+
+    assert bucket is not None
+    assert "expired-client" not in store
+    assert "active-client" in store
+    assert "new-client" in store
+
+
+def test_login_rejects_capacity_without_evicting_active_sessions(tmp_path, monkeypatch):
+    monkeypatch.setattr(web, "MAX_SESSIONS", 1)
+    monkeypatch.setattr(web, "ADMIN_AUDIT_FILE", tmp_path / "admin_audit.jsonl")
+    monkeypatch.setattr(web, "_SESSIONS", web.OrderedDict())
+
+    client = TestClient(web.app)
+    first = client.post("/api/login", json={"token": web.SESSION_TOKEN})
+    assert first.status_code == 200
+
+    session_id = client.cookies.get("sentinel_session")
+    assert session_id in web._SESSIONS
+
+    second = client.post("/api/login", json={"token": web.SESSION_TOKEN})
+    assert second.status_code == 429
+
+    # The original active session must remain valid.
+    assert session_id in web._SESSIONS
+    assert web._get_valid_session(session_id) is not None
+
+
+def test_login_reclaims_expired_sessions_at_capacity(tmp_path, monkeypatch):
+    monkeypatch.setattr(web, "MAX_SESSIONS", 1)
+    monkeypatch.setattr(web, "ADMIN_AUDIT_FILE", tmp_path / "admin_audit.jsonl")
+    monkeypatch.setattr(
+        web,
+        "_SESSIONS",
+        web.OrderedDict([
+            ("expired-session", {
+                "csrf": "expired-csrf",
+                "expires_mono": time.monotonic() - 1.0,
+            }),
+        ]),
+    )
+
+    client = TestClient(web.app)
+    response = client.post("/api/login", json={"token": web.SESSION_TOKEN})
+
+    assert response.status_code == 200
+    assert "expired-session" not in web._SESSIONS
+    new_session_id = client.cookies.get("sentinel_session")
+    assert new_session_id in web._SESSIONS
+
+
 def test_web_soc_enforces_session_auth_cache_headers_and_negative_ttl(tmp_path, monkeypatch):
     monkeypatch.setattr(web, "ADMIN_AUDIT_FILE", tmp_path / "admin_audit.jsonl")
     client = TestClient(web.app)
@@ -323,6 +419,30 @@ def test_allowlist_atomic_validation_and_unavailable_backend(tmp_path, monkeypat
 
     monkeypatch.setattr(responder, "resolve_firewall_backend", lambda s=None: (None, "None (Unavailable)"))
     assert responder.block_ip("93.184.216.30", dry_run=False).action == "UNAVAILABLE"
+
+def test_correlator_preserves_active_host_evidence_at_capacity(monkeypatch):
+    monkeypatch.setattr(correlator, "MAX_TRACKED_HOSTS", 1)
+    correlator.reset_correlator()
+    assert correlator.record_tactic("192.0.2.10", "DNS_TUNNEL", now=100.0) is None
+    assert correlator.record_tactic("192.0.2.11", "PORT_SCAN", now=101.0) is None
+    assert ("192.0.2.10", "*") in correlator._HOST_TACTICS
+    assert ("192.0.2.11", "*") not in correlator._HOST_TACTICS
+
+
+def test_correlator_preserves_active_cooldowns_at_capacity(monkeypatch):
+    monkeypatch.setattr(correlator, "MAX_TRACKED_HOSTS", 2)
+    correlator.reset_correlator()
+    existing_key = ("192.0.2.20", "*")
+    second_key = ("192.0.2.22", "*")
+    correlator._CHAIN_COOLDOWN[existing_key] = 100.0
+    correlator._CHAIN_COOLDOWN[second_key] = 100.0
+    assert correlator.record_tactic("192.0.2.21", "DNS_TUNNEL", now=100.0) is None
+    assert correlator.record_tactic("192.0.2.21", "PORT_SCAN", now=101.0) is None
+    assert correlator._CHAIN_COOLDOWN == {
+        existing_key: 100.0,
+        second_key: 100.0,
+    }
+
 
 def test_arp_cannot_bypass_autoblock_via_intrusion_chain(monkeypatch):
     correlator.reset_correlator()
@@ -810,6 +930,34 @@ def test_manifest_key_rejects_symlink(tmp_path):
         detector._get_manifest_key(evidence_dir)
 
 
+
+def test_manifest_key_accepts_legacy_evidence_directory_location(tmp_path):
+    evidence_dir = tmp_path / "evidence"
+    evidence_dir.mkdir()
+    legacy_key = evidence_dir / ".manifest_key"
+    expected_key = b"L" * 32
+    legacy_key.write_bytes(expected_key)
+
+    if os.name == "posix":
+        legacy_key.chmod(0o600)
+
+    assert detector._get_manifest_key(evidence_dir) == expected_key
+
+
+def test_manifest_key_creation_uses_secure_length_and_permissions(tmp_path):
+    evidence_dir = tmp_path / "evidence"
+    key_file = tmp_path / ".manifest_key"
+
+    key = detector._get_manifest_key(evidence_dir)
+
+    assert len(key) == 32
+    assert key_file.read_bytes() == key
+    assert not key_file.is_symlink()
+
+    if os.name == "posix":
+        assert key_file.stat().st_mode & 0o777 == 0o600
+
+
 def test_existing_manifest_with_missing_key_fails_closed(tmp_path):
     evidence_dir = tmp_path / "evidence"
     evidence_dir.mkdir()
@@ -1081,3 +1229,1071 @@ def test_dashboard_html_has_no_inline_event_handlers():
     )
     matches = pattern.findall(content)
     assert not matches, f"Found inline event handler(s) in src/dashboard.html: {matches}"
+
+
+def test_detector_alert_cooldowns_preserved_at_capacity(monkeypatch):
+    monkeypatch.setattr(detector, "MAX_TRACKED_IPS", 2)
+    detector.last_alerted.clear()
+
+    try:
+        assert detector.should_alert("TEST", "192.0.2.1", now=100.0)
+        assert detector.should_alert("TEST", "192.0.2.2", now=100.0)
+
+        # A new key must not evict either active cooldown.
+        assert detector.should_alert("TEST", "192.0.2.3", now=101.0) is False
+        assert ("TEST", "192.0.2.1") in detector.last_alerted
+        assert ("TEST", "192.0.2.2") in detector.last_alerted
+    finally:
+        detector.last_alerted.clear()
+
+
+@pytest.mark.scapy
+def test_detector_port_history_preserves_active_flows_at_capacity(monkeypatch):
+    monkeypatch.setattr(detector, "MAX_TRACKED_IPS", 2)
+    monkeypatch.setattr(detector.time, "monotonic", lambda: 101.0)
+
+    detector.reset_port_history()
+    first = ("192.0.2.1", "198.51.100.1")
+    second = ("192.0.2.2", "198.51.100.2")
+    third = ("192.0.2.3", "198.51.100.3")
+
+    try:
+        with detector._STATE_LOCK:
+            detector.port_history[first].append((100.0, 22))
+            detector.port_history[second].append((100.0, 23))
+
+        pkt = IP(src=third[0], dst=third[1]) / TCP(dport=443, flags="S")
+        detector.analyze_packet(pkt)
+
+        with detector._STATE_LOCK:
+            assert first in detector.port_history
+            assert second in detector.port_history
+            assert third not in detector.port_history
+            assert list(detector.port_history[first]) == [(100.0, 22)]
+            assert list(detector.port_history[second]) == [(100.0, 23)]
+    finally:
+        detector.reset_port_history()
+
+
+@pytest.mark.scapy
+def test_detector_arp_preserves_active_entries_at_capacity(monkeypatch):
+    monkeypatch.setattr(detector, "MAX_TRACKED_IPS", 2)
+    monkeypatch.setattr(detector.time, "monotonic", lambda: 101.0)
+
+    with detector._STATE_LOCK:
+        detector.arp_table.clear()
+        detector.arp_table["192.0.2.1"] = {
+            "mac": "aa:bb:cc:00:00:01",
+            "status": "OBSERVED",
+            "seen_at": "100.0",
+        }
+        detector.arp_table["192.0.2.2"] = {
+            "mac": "aa:bb:cc:00:00:02",
+            "status": "OBSERVED",
+            "seen_at": "100.0",
+        }
+
+    try:
+        pkt = ARP(
+            op=2,
+            psrc="192.0.2.3",
+            hwsrc="aa:bb:cc:00:00:03",
+        )
+        detector.handle_arp(pkt)
+
+        with detector._STATE_LOCK:
+            assert "192.0.2.1" in detector.arp_table
+            assert "192.0.2.2" in detector.arp_table
+            assert "192.0.2.3" not in detector.arp_table
+    finally:
+        with detector._STATE_LOCK:
+            detector.arp_table.clear()
+
+
+def test_seed_trusted_arp_respects_capacity_without_evicting_existing(monkeypatch):
+    monkeypatch.setattr(detector, "MAX_TRACKED_IPS", 2)
+
+    with detector._STATE_LOCK:
+        detector.arp_table.clear()
+
+    try:
+        detector.seed_trusted_arp("192.0.2.1", "aa:bb:cc:00:00:01")
+        detector.seed_trusted_arp("192.0.2.2", "aa:bb:cc:00:00:02")
+
+        # A new trusted entry must be rejected at capacity.
+        detector.seed_trusted_arp("192.0.2.3", "aa:bb:cc:00:00:03")
+
+        # Updating an existing trusted entry must still work.
+        detector.seed_trusted_arp("192.0.2.1", "aa:bb:cc:00:00:11")
+
+        with detector._STATE_LOCK:
+            assert set(detector.arp_table) == {"192.0.2.1", "192.0.2.2"}
+            assert detector.arp_table["192.0.2.1"]["mac"] == "aa:bb:cc:00:00:11"
+            assert detector.arp_table["192.0.2.1"]["status"] == "TRUSTED"
+    finally:
+        with detector._STATE_LOCK:
+            detector.arp_table.clear()
+
+
+def test_firewall_recovery_rejects_oversized_state_file(tmp_path, monkeypatch):
+    state_file = tmp_path / "firewall_state.json"
+    monkeypatch.setattr(responder, "STATE_FILE", state_file)
+    monkeypatch.setattr(responder, "ALLOWLIST_FILE", tmp_path / "allowlist.json")
+    responder.reset_blocked_cache(clear_state_file=True)
+
+    state_file.write_bytes(b" " * (1024 * 1024 + 1))
+    monkeypatch.setattr(
+        responder,
+        "_discover_owned_os_rules",
+        lambda: {"93.184.216.200": ("deadbeef", "iptables")},
+    )
+
+    try:
+        rec = responder.reconcile_persisted_blocks(path=state_file, dry_run=False)
+
+        assert len(rec["corrupted_backups"]) == 1
+        assert Path(rec["corrupted_backups"][0]).exists()
+        assert rec["restored"] == ["93.184.216.200"]
+    finally:
+        responder.reset_blocked_cache(clear_state_file=True)
+
+
+def test_honeypot_enforces_per_service_connection_limit(monkeypatch):
+    monkeypatch.setattr(honeypot, "MAX_CONNECTIONS_PER_SERVICE", 2)
+    monkeypatch.setattr(honeypot, "CONN_SEMAPHORE", threading.BoundedSemaphore(4))
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+
+    stop_event = threading.Event()
+    ready_event = threading.Event()
+    release_handlers = threading.Event()
+    handler_lock = threading.Lock()
+    accepted = []
+
+    def blocking_handler(conn, addr):
+        with handler_lock:
+            accepted.append(addr)
+            if len(accepted) >= 2:
+                ready_event.set()
+        release_handlers.wait(5)
+
+    listener = threading.Thread(
+        target=honeypot._serve_tcp,
+        args=(
+            "127.0.0.1",
+            port,
+            blocking_handler,
+            "Test concurrency listener",
+            stop_event,
+            None,
+        ),
+        daemon=True,
+    )
+    clients = []
+
+    try:
+        listener.start()
+
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            status = honeypot.LISTENER_STATUS.get(
+                "Test concurrency listener", {}
+            )
+            if status.get("state") == "RUNNING":
+                break
+            time.sleep(0.01)
+        else:
+            pytest.fail("Test listener did not start")
+
+        for _ in range(2):
+            clients.append(
+                socket.create_connection(("127.0.0.1", port), timeout=2)
+            )
+
+        assert ready_event.wait(3), "Two handlers did not become active"
+
+        third = socket.create_connection(("127.0.0.1", port), timeout=2)
+        clients.append(third)
+        third.settimeout(3)
+
+        # The listener should immediately close the excess connection.
+        assert third.recv(1) == b""
+
+        with handler_lock:
+            assert len(accepted) == 2
+
+    finally:
+        release_handlers.set()
+        stop_event.set()
+
+        for client in clients:
+            try:
+                client.close()
+            except OSError:
+                pass
+
+        listener.join(timeout=3)
+        assert not listener.is_alive(), "Test listener did not stop"
+
+
+def test_honeypot_enforces_global_connection_limit(monkeypatch):
+    monkeypatch.setattr(honeypot, "MAX_CONNECTIONS_PER_SERVICE", 5)
+    monkeypatch.setattr(honeypot, "CONN_SEMAPHORE", threading.BoundedSemaphore(2))
+
+    ports = []
+    for _ in range(2):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind(("127.0.0.1", 0))
+            ports.append(probe.getsockname()[1])
+
+    stop_event = threading.Event()
+    release_handlers = threading.Event()
+    accepted = []
+    accepted_lock = threading.Lock()
+    ready_event = threading.Event()
+    listeners = []
+    clients = []
+
+    def blocking_handler(conn, addr):
+        with accepted_lock:
+            accepted.append(addr)
+            if len(accepted) >= 2:
+                ready_event.set()
+        release_handlers.wait(5)
+
+    try:
+        for index, port in enumerate(ports):
+            ready = threading.Event()
+            listener = threading.Thread(
+                target=honeypot._serve_tcp,
+                args=(
+                    "127.0.0.1",
+                    port,
+                    blocking_handler,
+                    f"Global limit listener {index}",
+                    stop_event,
+                    ready,
+                ),
+                daemon=True,
+            )
+            listeners.append(listener)
+            listener.start()
+            assert ready.wait(3), "Listener did not finish startup"
+            assert honeypot.LISTENER_STATUS[
+                f"Global limit listener {index}"
+            ]["state"] == "RUNNING"
+
+        for port in ports:
+            clients.append(
+                socket.create_connection(("127.0.0.1", port), timeout=2)
+            )
+
+        assert ready_event.wait(3), "Two handlers did not become active"
+
+        third = socket.create_connection(("127.0.0.1", ports[1]), timeout=2)
+        clients.append(third)
+        third.settimeout(3)
+
+        assert third.recv(1) == b""
+
+        with accepted_lock:
+            assert len(accepted) == 2
+
+    finally:
+        release_handlers.set()
+        stop_event.set()
+
+        for client in clients:
+            try:
+                client.close()
+            except OSError:
+                pass
+
+        for listener in listeners:
+            listener.join(timeout=3)
+            assert not listener.is_alive(), "Test listener did not stop"
+
+
+def test_reconciliation_preserves_pending_rule_metadata_on_save_failure(
+    tmp_path, monkeypatch
+):
+    state_file = tmp_path / "firewall_state.json"
+    monkeypatch.setattr(responder, "STATE_FILE", state_file)
+    responder.reset_blocked_cache(clear_state_file=True)
+
+    state_file.write_text(
+        json.dumps({"version": 2, "blocks": {}}),
+        encoding="utf-8",
+    )
+
+    original_save = responder._save_state_unlocked
+    save_calls = 0
+
+    def fail_first_save(path=None):
+        nonlocal save_calls
+        save_calls += 1
+        if save_calls == 1:
+            raise OSError("simulated disk failure")
+        return original_save(path)
+
+    monkeypatch.setattr(responder, "_save_state_unlocked", fail_first_save)
+
+    with responder._BLOCKED_LOCK:
+        responder._ACTIVE_RULES["93.184.216.201"] = {
+            "expires_mono": None,
+            "rule_id": "deadbeef",
+            "backend": "iptables",
+            "reconcile_pending": True,
+            "reconcile_reason": "test_pending",
+        }
+
+    try:
+        responder.reconcile_persisted_blocks(path=state_file)
+
+        with responder._BLOCKED_LOCK:
+            entry = responder._ACTIVE_RULES["93.184.216.201"]
+
+        assert entry["rule_id"] == "deadbeef"
+        assert entry["backend"] == "iptables"
+        assert entry["reconcile_pending"] is True
+    finally:
+        responder.reset_blocked_cache(clear_state_file=True)
+
+
+def test_reconciliation_recovers_os_rules_missing_from_valid_state(tmp_path, monkeypatch):
+    state_file = tmp_path / "firewall_state.json"
+    monkeypatch.setattr(responder, "STATE_FILE", state_file)
+    responder.reset_blocked_cache(clear_state_file=True)
+
+    state_file.write_text(
+        json.dumps({
+            "version": 2,
+            "blocks": {
+                "93.184.216.210": {
+                    "expires_at": None,
+                    "rule_id": "persist01",
+                    "backend": "iptables",
+                }
+            },
+        }),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(
+        responder,
+        "_discover_owned_os_rules",
+        lambda: {
+            "93.184.216.211": ("recover01", "iptables"),
+        },
+    )
+
+    try:
+        result = responder.reconcile_persisted_blocks(path=state_file)
+
+        saved = json.loads(state_file.read_text(encoding="utf-8"))
+        records = saved["blocks"]
+
+        assert result["restored"] == ["93.184.216.210", "93.184.216.211"]
+        assert records["93.184.216.210"]["rule_id"] == "persist01"
+        assert records["93.184.216.211"]["rule_id"] == "recover01"
+        assert records["93.184.216.211"]["backend"] == "iptables"
+    finally:
+        responder.reset_blocked_cache(clear_state_file=True)
+
+
+def test_alert_tailer_continues_after_processing_exception(tmp_path, monkeypatch):
+    log_file = tmp_path / "alerts.jsonl"
+    monkeypatch.setattr(cli, "LOG_FILE", log_file)
+
+    stop_event = threading.Event()
+    opened_event = threading.Event()
+    processed = []
+
+    original_fstat = cli.os.fstat
+
+    def signal_fstat(fd):
+        result = original_fstat(fd)
+        opened_event.set()
+        return result
+
+    monkeypatch.setattr(cli.os, "fstat", signal_fstat)
+
+    def fake_evaluate(alert, **kwargs):
+        processed.append(alert["source_ip"])
+        if len(processed) == 1:
+            raise RuntimeError("simulated alert failure")
+        stop_event.set()
+
+    monkeypatch.setattr(cli, "evaluate_alert_response", fake_evaluate)
+
+    worker = threading.Thread(
+        target=cli.process_new_alerts,
+        kwargs={"dry_run": True, "stop_event": stop_event},
+    )
+    worker.start()
+
+    try:
+        assert opened_event.wait(timeout=2), "Tailer did not open the alert log"
+
+        with log_file.open("a", encoding="utf-8") as stream:
+            stream.write('{"source_ip":"192.0.2.10"}\n')
+            stream.write('{"source_ip":"192.0.2.11"}\n')
+            stream.flush()
+
+        worker.join(timeout=3)
+        assert not worker.is_alive()
+        assert processed == ["192.0.2.10", "192.0.2.11"]
+    finally:
+        stop_event.set()
+        worker.join(timeout=1)
+
+
+def test_ttl_reaper_continues_after_exception(monkeypatch):
+    stop_event = threading.Event()
+    calls = []
+
+    def fake_reap():
+        calls.append(len(calls) + 1)
+        if len(calls) == 1:
+            raise RuntimeError("simulated reaper failure")
+        stop_event.set()
+        return []
+
+    monkeypatch.setattr(responder, "reap_expired_blocks", fake_reap)
+    monkeypatch.setattr(stop_event, "wait", lambda timeout: None)
+
+    cli.ttl_reaper_loop(stop_event)
+
+    assert len(calls) == 2
+
+
+def test_load_recent_alerts_returns_newest_entries(tmp_path, monkeypatch):
+    log_file = tmp_path / "alerts.jsonl"
+    monkeypatch.setattr(cli, "LOG_FILE", log_file)
+
+    log_file.write_text(
+        '{"source_ip":"192.0.2.1"}\n'
+        '{"source_ip":"192.0.2.2"}\n'
+        '{"source_ip":"192.0.2.3"}\n',
+        encoding="utf-8",
+    )
+
+    alerts = cli.load_recent_alerts(limit=2)
+    assert [item["source_ip"] for item in alerts] == [
+        "192.0.2.3",
+        "192.0.2.2",
+    ]
+
+
+def test_load_recent_alerts_reads_no_more_than_byte_limit(tmp_path, monkeypatch):
+    log_file = tmp_path / "alerts.jsonl"
+    monkeypatch.setattr(cli, "LOG_FILE", log_file)
+    monkeypatch.setattr(cli, "MAX_RECENT_ALERT_BYTES", 128)
+
+    log_file.write_bytes(
+        b'{"source_ip":"192.0.2.1"}\n' * 100
+    )
+
+    original_open = Path.open
+    bytes_read = []
+
+    class ReadTracker:
+        def __init__(self, wrapped):
+            self.wrapped = wrapped
+
+        def __enter__(self):
+            self.wrapped.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self.wrapped.__exit__(*args)
+
+        def seek(self, *args):
+            return self.wrapped.seek(*args)
+
+        def tell(self):
+            return self.wrapped.tell()
+
+        def read(self, size=-1):
+            data = self.wrapped.read(size)
+            bytes_read.append(len(data))
+            return data
+
+    def tracked_open(self, *args, **kwargs):
+        result = original_open(self, *args, **kwargs)
+        if self == log_file and args and args[0] == "rb":
+            return ReadTracker(result)
+        return result
+
+    monkeypatch.setattr(Path, "open", tracked_open)
+
+    cli.load_recent_alerts()
+
+    assert bytes_read
+    assert sum(bytes_read) <= 128
+
+
+def test_load_recent_alerts_handles_oversized_single_line(tmp_path, monkeypatch):
+    log_file = tmp_path / "alerts.jsonl"
+    monkeypatch.setattr(cli, "LOG_FILE", log_file)
+    monkeypatch.setattr(cli, "MAX_RECENT_ALERT_BYTES", 128)
+
+    log_file.write_bytes(b"x" * 4096)
+
+    assert cli.load_recent_alerts() == []
+
+
+def test_alert_tailer_retries_initial_log_open_failure(tmp_path, monkeypatch):
+    log_file = tmp_path / "alerts.jsonl"
+    monkeypatch.setattr(cli, "LOG_FILE", log_file)
+
+    original_open = Path.open
+    attempts = []
+    retry_succeeded = threading.Event()
+    stop_event = threading.Event()
+
+    def flaky_open(self, *args, **kwargs):
+        if self == log_file and args and args[0] == "r":
+            attempts.append(1)
+            if len(attempts) == 1:
+                raise OSError("simulated temporary open failure")
+            result = original_open(self, *args, **kwargs)
+            retry_succeeded.set()
+            return result
+        return original_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", flaky_open)
+
+    worker = threading.Thread(
+        target=cli.process_new_alerts,
+        kwargs={"dry_run": True, "stop_event": stop_event},
+    )
+    worker.start()
+
+    try:
+        assert retry_succeeded.wait(timeout=4)
+        assert worker.is_alive()
+        assert len(attempts) >= 2
+    finally:
+        stop_event.set()
+        worker.join(timeout=2)
+
+    assert not worker.is_alive()
+
+
+@pytest.mark.scapy
+def test_unsanitizable_packets_are_not_added_to_evidence_ring_buffer(monkeypatch):
+    detector.packet_ring_buffer.clear()
+    monkeypatch.setattr(
+        detector, "_minimize_packet_for_evidence", lambda pkt: None
+    )
+
+    pkt = IP(src="93.184.216.220", dst="10.0.0.1") / TCP(
+        dport=8080, flags="S"
+    )
+    detector.analyze_packet(pkt)
+
+    assert len(detector.packet_ring_buffer) == 0
+
+
+@pytest.mark.scapy
+def test_unsanitizable_packets_are_not_written_to_pcap(tmp_path, monkeypatch):
+    from scapy.all import Raw
+
+    evidence_dir = tmp_path / "evidence"
+    monkeypatch.setattr(detector, "EVIDENCE_DIR", evidence_dir)
+    detector.packet_ring_buffer.clear()
+
+    pkt = IP(src="93.184.216.221", dst="10.0.0.1") / TCP(
+        dport=8080, flags="PA"
+    ) / Raw(load=b"SensitivePayload123")
+    detector.packet_ring_buffer.append(pkt)
+
+    monkeypatch.setattr(
+        detector, "_minimize_packet_for_evidence", lambda pkt: None
+    )
+
+    saved = detector.save_pcap_evidence("PORT_SCAN", "93.184.216.221")
+
+    assert saved is None
+    assert not evidence_dir.exists()
+    detector.packet_ring_buffer.clear()
+
+
+def test_reconciliation_reports_final_state_save_failure(tmp_path, monkeypatch):
+    state_file = tmp_path / "firewall_state.json"
+    monkeypatch.setattr(responder, "STATE_FILE", state_file)
+    responder.reset_blocked_cache(clear_state_file=True)
+
+    monkeypatch.setattr(
+        responder,
+        "_discover_owned_os_rules",
+        lambda: {
+            "93.184.216.212": ("recover02", "iptables"),
+        },
+    )
+
+    def fail_save(path=None):
+        raise OSError("simulated firewall state disk failure")
+
+    monkeypatch.setattr(responder, "_save_state_unlocked", fail_save)
+
+    try:
+        result = responder.reconcile_persisted_blocks(path=state_file)
+
+        assert result["persistence_errors"]
+        assert "Unable to persist reconciled firewall state" in result["persistence_errors"]
+
+        with responder._BLOCKED_LOCK:
+            entry = responder._ACTIVE_RULES["93.184.216.212"]
+
+        assert entry["rule_id"] == "recover02"
+        assert entry["backend"] == "iptables"
+    finally:
+        responder.reset_blocked_cache(clear_state_file=True)
+
+
+def test_unblock_preserves_reconciliation_metadata_when_state_save_fails(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(responder, "STATE_FILE", tmp_path / "firewall_state.json")
+    responder.reset_blocked_cache(clear_state_file=True)
+
+    ip = "93.184.216.230"
+    original = {
+        "expires_mono": None,
+        "rule_id": "unblock123",
+        "backend": "iptables",
+        "reason": "test",
+    }
+
+    monkeypatch.setattr(
+        responder, "build_unblock_command",
+        lambda *args, **kwargs: ["fake-firewall-unblock"],
+    )
+    monkeypatch.setattr(
+        responder.subprocess, "run",
+        lambda *args, **kwargs: None,
+    )
+
+    def fail_save(*args, **kwargs):
+        raise OSError("simulated state-file failure")
+
+    monkeypatch.setattr(responder, "_save_state_unlocked", fail_save)
+
+    try:
+        with responder._BLOCKED_LOCK:
+            responder._ACTIVE_RULES[ip] = dict(original)
+
+        result = responder.unblock_ip(ip, dry_run=False)
+
+        assert result.action == "ERROR"
+        assert "reconciliation pending" in result.reason.lower()
+
+        with responder._BLOCKED_LOCK:
+            retained = responder._ACTIVE_RULES[ip]
+
+        assert retained["rule_id"] == original["rule_id"]
+        assert retained["backend"] == original["backend"]
+        assert retained["reconcile_pending"] is True
+    finally:
+        responder.reset_blocked_cache(clear_state_file=True)
+
+
+def test_firewall_discovery_reports_nonzero_netsh_status(monkeypatch):
+    monkeypatch.setattr(responder.platform, "system", lambda: "Windows")
+
+    def fake_run(*args, **kwargs):
+        return type("Result", (), {
+            "returncode": 1,
+            "stdout": "",
+            "stderr": "Access denied",
+        })()
+
+    monkeypatch.setattr(responder.subprocess, "run", fake_run)
+
+    recovered, errors = responder._discover_owned_os_rules()
+
+    assert recovered == {}
+    assert any("netsh" in error and "1" in error for error in errors)
+
+
+def test_firewall_discovery_recovers_rules_despite_another_backend_failure(monkeypatch):
+    monkeypatch.setattr(responder.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(
+        responder.shutil,
+        "which",
+        lambda name: f"/usr/sbin/{name}" if name in ("iptables", "ip6tables") else None,
+    )
+
+    def fake_run(command, **kwargs):
+        if command[0] == "iptables":
+            return type("Result", (), {
+                "returncode": 0,
+                "stdout": (
+                    '-A INPUT -s 93.184.216.222 '
+                    '-m comment --comment "SentinelNet:deadbeef" -j DROP\n'
+                ),
+                "stderr": "",
+            })()
+        return type("Result", (), {
+            "returncode": 2,
+            "stdout": "",
+            "stderr": "Permission denied",
+        })()
+
+    monkeypatch.setattr(responder.subprocess, "run", fake_run)
+
+    recovered, errors = responder._discover_owned_os_rules()
+
+    assert recovered["93.184.216.222"] == ("deadbeef", "iptables")
+    assert any("ip6tables" in error and "2" in error for error in errors)
+
+
+def test_reconciliation_returns_firewall_discovery_errors(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        responder,
+        "_discover_owned_os_rules",
+        lambda: ({}, ["iptables discovery failed: PermissionError"]),
+    )
+
+    result = responder.reconcile_persisted_blocks(
+        path=tmp_path / "firewall_state.json",
+        dry_run=True,
+    )
+
+    assert result["discovery_errors"] == [
+        "iptables discovery failed: PermissionError"
+    ]
+
+
+@pytest.mark.parametrize(
+    "builder",
+    [responder.build_firewall_command, responder.build_unblock_command],
+)
+@pytest.mark.parametrize("bad_rule_id", ["bad;id", "bad id", "../escape", "x" * 17])
+def test_firewall_command_builders_reject_unsafe_rule_ids(builder, bad_rule_id):
+    with pytest.raises(ValueError, match="Invalid firewall rule ID"):
+        builder(
+            "93.184.216.5",
+            rule_id=bad_rule_id,
+            system_name="Linux",
+            backend_override="ufw",
+        )
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"expires_at": None, "rule_id": "bad;id", "backend": "iptables"},
+        {"expires_at": None, "rule_id": "safe123", "backend": "unknown"},
+    ],
+)
+def test_firewall_state_rejects_invalid_rule_metadata(
+    tmp_path, monkeypatch, entry
+):
+    state_file = tmp_path / "firewall_state.json"
+    monkeypatch.setattr(responder, "STATE_FILE", state_file)
+    monkeypatch.setattr(responder, "_discover_owned_os_rules", lambda: {})
+    responder.reset_blocked_cache(clear_state_file=True)
+
+    state_file.write_text(
+        json.dumps({
+            "version": 2,
+            "blocks": {"93.184.216.240": entry},
+        }),
+        encoding="utf-8",
+    )
+
+    try:
+        result = responder.reconcile_persisted_blocks(path=state_file)
+
+        assert result["restored"] == []
+        assert len(result["corrupted_backups"]) == 1
+        assert Path(result["corrupted_backups"][0]).exists()
+        assert "93.184.216.240" not in {
+            item["ip"] for item in responder.get_active_blocks()
+        }
+    finally:
+        responder.reset_blocked_cache(clear_state_file=True)
+
+
+def test_firewall_state_preserves_legacy_rule_id_without_backend(
+    tmp_path, monkeypatch
+):
+    state_file = tmp_path / "firewall_state.json"
+    monkeypatch.setattr(responder, "STATE_FILE", state_file)
+    monkeypatch.setattr(responder, "_discover_owned_os_rules", lambda: {})
+    responder.reset_blocked_cache(clear_state_file=True)
+
+    state_file.write_text(
+        json.dumps({
+            "version": 2,
+            "blocks": {
+                "93.184.216.241": {
+                    "expires_at": None,
+                    "rule_id": "legacy-01",
+                }
+            },
+        }),
+        encoding="utf-8",
+    )
+
+    try:
+        result = responder.reconcile_persisted_blocks(path=state_file)
+
+        assert result["restored"] == ["93.184.216.241"]
+        active = {
+            item["ip"]: item for item in responder.get_active_blocks()
+        }
+        assert active["93.184.216.241"]["rule_id"] == "legacy-01"
+        assert active["93.184.216.241"].get("backend") is None
+    finally:
+        responder.reset_blocked_cache(clear_state_file=True)
+
+
+def test_pending_reconciliation_saves_to_custom_state_path(tmp_path, monkeypatch):
+    default_state = tmp_path / "default_state.json"
+    custom_state = tmp_path / "custom_state.json"
+
+    monkeypatch.setattr(responder, "STATE_FILE", default_state)
+    responder.reset_blocked_cache(clear_state_file=True)
+    monkeypatch.setattr(responder, "_discover_owned_os_rules", lambda: {})
+
+    ip = "93.184.216.231"
+
+    try:
+        with responder._BLOCKED_LOCK:
+            responder._ACTIVE_RULES[ip] = {
+                "expires_mono": None,
+                "rule_id": "custom123",
+                "backend": "iptables",
+                "reconcile_pending": True,
+            }
+
+        result = responder.reconcile_persisted_blocks(path=custom_state)
+
+        assert not result["persistence_errors"]
+        assert custom_state.exists()
+        assert json.loads(custom_state.read_text(encoding="utf-8"))["blocks"] == {}
+        assert not default_state.exists()
+
+        with responder._BLOCKED_LOCK:
+            assert ip not in responder._ACTIVE_RULES
+    finally:
+        responder.reset_blocked_cache(clear_state_file=True)
+
+
+
+def test_expired_reconciliation_saves_to_custom_state_path(tmp_path, monkeypatch):
+    default_state = tmp_path / "default_state.json"
+    custom_state = tmp_path / "custom_state.json"
+    ip = "93.184.216.232"
+
+    monkeypatch.setattr(responder, "STATE_FILE", default_state)
+    responder.reset_blocked_cache(clear_state_file=True)
+    monkeypatch.setattr(responder, "_discover_owned_os_rules", lambda: {})
+    monkeypatch.setattr(
+        responder,
+        "build_unblock_command",
+        lambda *args, **kwargs: ["fake-firewall-unblock"],
+    )
+    monkeypatch.setattr(responder.subprocess, "run", lambda *args, **kwargs: None)
+
+    custom_state.write_text(
+        json.dumps({
+            "version": 2,
+            "blocks": {
+                ip: {
+                    "expires_at": time.time() - 60,
+                    "rule_id": "expired123",
+                    "backend": "iptables",
+                }
+            },
+        }),
+        encoding="utf-8",
+    )
+
+    try:
+        result = responder.reconcile_persisted_blocks(path=custom_state)
+
+        assert result["expired"] == [ip]
+        assert not result["persistence_errors"]
+        assert json.loads(custom_state.read_text(encoding="utf-8"))["blocks"] == {}
+        assert not default_state.exists()
+
+        with responder._BLOCKED_LOCK:
+            assert ip not in responder._ACTIVE_RULES
+    finally:
+        responder.reset_blocked_cache(clear_state_file=True)
+
+
+def test_ufw_discovery_recovers_inbound_sentinelnet_rule(monkeypatch):
+    monkeypatch.setattr(responder.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(
+        responder.shutil,
+        "which",
+        lambda name: "/usr/sbin/ufw" if name == "ufw" else None,
+    )
+
+    def fake_run(command, **kwargs):
+        assert command == ["ufw", "status"]
+        return type("Result", (), {
+            "returncode": 0,
+            "stdout": (
+                "Anywhere DENY IN 93.184.216.230 "
+                "# SentinelNet:deadbeef\n"
+            ),
+            "stderr": "",
+        })()
+
+    monkeypatch.setattr(responder.subprocess, "run", fake_run)
+
+    recovered, errors = responder._discover_owned_os_rules()
+
+    assert recovered["93.184.216.230"] == ("deadbeef", "ufw")
+    assert errors == []
+
+
+def test_correlator_emits_retained_chain_after_cooldown_capacity_frees(monkeypatch):
+    monkeypatch.setattr(correlator, "MAX_TRACKED_HOSTS", 1)
+    correlator.reset_correlator()
+
+    occupied_key = ("192.0.2.30", "*")
+    target_key = ("192.0.2.31", "*")
+    correlator._CHAIN_COOLDOWN[occupied_key] = 100.0
+
+    assert correlator.record_tactic(
+        "192.0.2.31", "DNS_TUNNEL", now=101.0
+    ) is None
+    assert correlator.record_tactic(
+        "192.0.2.31", "PORT_SCAN", now=102.0
+    ) is None
+
+    assert target_key in correlator._HOST_TACTICS
+    assert occupied_key in correlator._CHAIN_COOLDOWN
+    assert target_key not in correlator._CHAIN_COOLDOWN
+
+    chain = correlator.record_tactic(
+        "192.0.2.31", "HTTP_FLOOD", now=161.0
+    )
+
+    assert chain is not None
+    assert chain["type"] == "INTRUSION_CHAIN"
+    assert set(chain["stages"]) == {"DNS_TUNNEL", "PORT_SCAN", "HTTP_FLOOD"}
+    assert target_key in correlator._CHAIN_COOLDOWN
+
+
+
+def test_alert_tailer_survives_invalid_utf8_and_processes_next_alert(tmp_path, monkeypatch):
+    log_file = tmp_path / "alerts.jsonl"
+    monkeypatch.setattr(cli, "LOG_FILE", log_file)
+
+    stop_event = threading.Event()
+    opened_event = threading.Event()
+    processed = []
+
+    original_fstat = cli.os.fstat
+
+    def signal_fstat(fd):
+        result = original_fstat(fd)
+        opened_event.set()
+        return result
+
+    monkeypatch.setattr(cli.os, "fstat", signal_fstat)
+
+    def fake_evaluate(alert, **kwargs):
+        processed.append(alert["source_ip"])
+        stop_event.set()
+
+    monkeypatch.setattr(cli, "evaluate_alert_response", fake_evaluate)
+
+    worker = threading.Thread(
+        target=cli.process_new_alerts,
+        kwargs={"dry_run": True, "stop_event": stop_event},
+    )
+    worker.start()
+
+    try:
+        assert opened_event.wait(timeout=2), "Tailer did not open the alert log"
+
+        with log_file.open("ab") as stream:
+            stream.write(b"\xff\xfe\n")
+            stream.write(b'{"source_ip":"192.0.2.12"}\n')
+            stream.flush()
+
+        worker.join(timeout=3)
+        assert not worker.is_alive()
+        assert processed == ["192.0.2.12"]
+    finally:
+        stop_event.set()
+        worker.join(timeout=1)
+
+
+def test_reconciliation_refuses_to_restore_beyond_active_rule_capacity(
+    tmp_path, monkeypatch
+):
+    state_file = tmp_path / "firewall_state.json"
+    original_state = {
+        "version": 2,
+        "blocks": {
+            "192.0.2.31": {
+                "expires_at": None,
+                "rule_id": "persist31",
+                "backend": "iptables",
+            },
+            "192.0.2.32": {
+                "expires_at": None,
+                "rule_id": "persist32",
+                "backend": "iptables",
+            },
+        },
+    }
+    original_bytes = json.dumps(original_state).encode("utf-8")
+    state_file.write_bytes(original_bytes)
+
+    responder.reset_blocked_cache(clear_state_file=False)
+    monkeypatch.setattr(responder, "MAX_ACTIVE_BLOCKS", 1)
+    monkeypatch.setattr(responder, "_discover_owned_os_rules", lambda: {})
+
+    try:
+        result = responder.reconcile_persisted_blocks(path=state_file)
+
+        assert result["capacity_errors"]
+        assert result["restored"] == []
+        assert set(result["retained"]) == {"192.0.2.31", "192.0.2.32"}
+        assert state_file.read_bytes() == original_bytes
+
+        with responder._BLOCKED_LOCK:
+            assert responder._ACTIVE_RULES == {}
+    finally:
+        responder.reset_blocked_cache(clear_state_file=False)
+
+
+def test_active_blocking_startup_refuses_firewall_capacity_overflow(monkeypatch):
+    monkeypatch.setattr(cli.sys, "argv", ["sentinelnet", "--active-block"])
+    monkeypatch.setattr(cli, "validate_startup_config", lambda *args, **kwargs: [])
+    monkeypatch.setattr(
+        cli.responder, "resolve_firewall_backend",
+        lambda: ("iptables", "iptables"),
+    )
+    monkeypatch.setattr(cli, "_has_firewall_privileges", lambda: True)
+    monkeypatch.setattr(
+        cli.responder,
+        "reconcile_persisted_blocks",
+        lambda **kwargs: {
+            "restored": [],
+            "expired": [],
+            "retained": ["192.0.2.31", "192.0.2.32"],
+            "persistence_errors": [],
+            "capacity_errors": ["Configured capacity exceeded"],
+            "discovery_errors": [],
+        },
+    )
+
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+
+    assert exc.value.code == 2

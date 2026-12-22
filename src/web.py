@@ -67,15 +67,29 @@ class IpAction(BaseModel):
 class LoginRequest(BaseModel):
     token: str = Field(..., min_length=1, max_length=256)
 
-def _track_rate_bucket(store: OrderedDict[str, deque[float]], key: str, now: float) -> deque[float]:
+def _track_rate_bucket(
+    store: OrderedDict[str, deque[float]], key: str, now: float
+) -> deque[float] | None:
     dq = store.get(key)
     if dq is None:
-        while len(store) >= MAX_RATE_CLIENTS:
-            store.popitem(last=False)
+        if len(store) >= MAX_RATE_CLIENTS:
+            # Expire inactive clients before considering new state.
+            expired = [
+                client for client, events in store.items()
+                if not events or (now - events[-1]) > 60.0
+            ]
+            for client in expired:
+                store.pop(client, None)
+
+        # Never evict an active client's security history to admit a new key.
+        if len(store) >= MAX_RATE_CLIENTS:
+            return None
+
         dq = deque()
         store[key] = dq
     else:
         store.move_to_end(key)
+
     while dq and (now - dq[0]) > 60.0:
         dq.popleft()
     return dq
@@ -100,6 +114,8 @@ async def security_headers_and_rate_limit(request: Request, call_next):
     now = time.monotonic()
     with _RATE_LOCK:
         dq = _track_rate_bucket(_REQUEST_TIMES, client_ip, now)
+        if dq is None:
+            return JSONResponse(status_code=429, content={"detail": "Rate limit capacity reached"})
         if len(dq) >= 120:
             return JSONResponse(status_code=429, content={"detail": "Rate limit exceeded"})
         dq.append(now)
@@ -328,20 +344,40 @@ def login(payload: LoginRequest, request: Request, response: Response):
     now = time.monotonic()
     with _RATE_LOCK:
         fails = _track_rate_bucket(_FAILED_LOGINS, client_ip, now)
+        if fails is None:
+            raise HTTPException(status_code=429, detail="Login rate-limit capacity reached")
         if len(fails) >= 5:
             raise HTTPException(status_code=429, detail="Too many failed login attempts")
 
     if not payload.token or not hmac.compare_digest(payload.token.encode("utf-8"), SESSION_TOKEN.encode("utf-8")):
         with _RATE_LOCK:
-            _track_rate_bucket(_FAILED_LOGINS, client_ip, now).append(now)
+            failed_bucket = _track_rate_bucket(_FAILED_LOGINS, client_ip, now)
+            if failed_bucket is None:
+                raise HTTPException(status_code=429, detail="Login rate-limit capacity reached")
+            failed_bucket.append(now)
         raise HTTPException(status_code=403, detail="Invalid session token")
 
     session_id = secrets.token_urlsafe(24)
     csrf_token = secrets.token_urlsafe(16)
     with _RATE_LOCK:
-        while len(_SESSIONS) >= MAX_SESSIONS:
-            _SESSIONS.popitem(last=False)
-        _SESSIONS[session_id] = {"csrf": csrf_token, "expires_mono": now + SESSION_TTL_SECONDS}
+        # Reclaim expired sessions, but never evict an active user's session.
+        expired_sessions = [
+            sid for sid, meta in _SESSIONS.items()
+            if now >= meta["expires_mono"]
+        ]
+        for sid in expired_sessions:
+            _SESSIONS.pop(sid, None)
+
+        if len(_SESSIONS) >= MAX_SESSIONS:
+            raise HTTPException(
+                status_code=429,
+                detail="Session capacity reached; try again later",
+            )
+
+        _SESSIONS[session_id] = {
+            "csrf": csrf_token,
+            "expires_mono": now + SESSION_TTL_SECONDS,
+        }
 
     trusted_proxy = client_ip in TRUSTED_PROXIES
     is_https = request.url.scheme == "https" or (trusted_proxy and request.headers.get("x-forwarded-proto", "").lower() == "https")
